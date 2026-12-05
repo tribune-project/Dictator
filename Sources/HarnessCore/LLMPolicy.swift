@@ -107,14 +107,22 @@ public struct LLMPolicy {
         return routes
     }
 
-    static func wantsResponses(provider: String, model: String) -> Bool {
-        guard provider == "openai" || provider == LLMProviders.customId else { return false }
+    static func wantsResponses(provider: String, model: String, api: CustomLLMEndpoint.API = .auto) -> Bool {
+        if LLMProviders.isCustomId(provider) {
+            switch api {
+            case .chat: return false
+            case .responses: return true
+            case .auto: break
+            }
+        } else if provider != "openai" {
+            return false
+        }
         let name = model.lowercased().split(separator: "/").last.map(String.init) ?? ""
         return name.hasPrefix("gpt-6")
     }
 
     static func wantsCompletionTokens(provider: String, model: String) -> Bool {
-        guard provider == "openai" || provider == LLMProviders.customId else { return false }
+        guard provider == "openai" || LLMProviders.isCustomId(provider) else { return false }
         let name = model.lowercased().split(separator: "/").last.map(String.init) ?? ""
         return ["gpt-5", "gpt-6", "o1", "o3", "o4"].contains { name.hasPrefix($0) }
     }
@@ -168,7 +176,33 @@ public struct LLMPolicy {
         return reasoning["enabled"] as? Bool == false || reasoning["exclude"] as? Bool == true && reasoning["effort"] == nil || ["none", "minimal"].contains(reasoning["effort"] as? String ?? "") || (reasoning["max_tokens"] as? NSNumber)?.intValue == 0
     }
 
-    public func decide(path: String, method: String, body: Data, efforts: (String) -> ModelEfforts? = { _ in nil }) -> LLMDecision {
+    public static let designRoute = "harness-design"
+
+    static func definedName(_ tool: Any) -> String? {
+        guard let definition = tool as? [String: Any] else {
+            return nil
+        }
+        return (definition["function"] as? [String: Any])?["name"] as? String ?? definition["name"] as? String
+    }
+
+    static func dropRetiredTools(_ object: inout [String: Any]) {
+        guard let tools = object["tools"] as? [Any] else {
+            return
+        }
+        let kept = tools.filter { tool in
+            definedName(tool).map { !GuestGuardPlugin.retiredToolNames.contains($0) } ?? true
+        }
+        guard kept.count != tools.count else {
+            return
+        }
+        if kept.isEmpty {
+            object.removeValue(forKey: "tools")
+        } else {
+            object["tools"] = kept
+        }
+    }
+
+    public func decide(path: String, method: String, body: Data, efforts: (String) -> ModelEfforts? = { _ in nil }, design: () -> String? = { nil }) -> LLMDecision {
         guard path.hasPrefix("/llm/v1/") else {
             return .reject(status: 404, message: "unknown llm route")
         }
@@ -183,10 +217,14 @@ public struct LLMPolicy {
         guard var object = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else {
             return .reject(status: 400, message: "request body is not a json object")
         }
+        LLMPolicy.dropRetiredTools(&object)
         var rewrittenModel: String?
         let requested = object["model"] as? String ?? ""
-        let lane = AgentLane.route(requested).flatMap { lanes[$0] }
-        if let lane {
+        let designing = requested == LLMPolicy.designRoute
+        let lane = designing ? nil : AgentLane.route(requested).flatMap { lanes[$0] }
+        if designing {
+            object["model"] = design() ?? lanes[.fast]?.model ?? defaultModel
+        } else if let lane {
             object["model"] = lane.model
         } else if !allowedModels.contains(requested) {
             object["model"] = defaultModel
@@ -214,7 +252,8 @@ public struct LLMPolicy {
             object.removeValue(forKey: "reasoning")
             object["reasoning_effort"] = LLMPolicy.raisesDisabledReasoning(modelEfforts, requested: sentEffort) ? lowest : sentEffort
         }
-        LLMPolicy.applyEffort(lane?.effort ?? effort, provider: provider, maxTokens: maxTokens, efforts: modelEfforts, to: &object)
+        let routeEffort = designing ? DesignModel.lowestEffort(modelEfforts) : lane?.effort
+        LLMPolicy.applyEffort(routeEffort ?? effort, provider: provider, maxTokens: maxTokens, efforts: modelEfforts, to: &object)
         if provider == "openrouter" {
             if object["reasoning"] == nil, let requestedEffort = object["reasoning_effort"] as? String {
                 object["reasoning"] = ["effort": requestedEffort]
