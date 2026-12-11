@@ -67,6 +67,16 @@ PYTHON
     rm -f "$destination"
   fi
 }
+copy_usage_strings() {
+  local destination="$1" localization language
+  for localization in Sources/AgentHarnessApp/Resources/*.lproj; do
+    language="$(basename "$localization")"
+    if [ -f "$localization/InfoPlist.strings" ]; then
+      mkdir -p "$destination/Contents/Resources/$language"
+      cp "$localization/InfoPlist.strings" "$destination/Contents/Resources/$language/InfoPlist.strings"
+    fi
+  done
+}
 CLI_WORK="$(mktemp -d "$PWD/bin/.cli-build.XXXXXX")"
 trap 'rm -rf "$CLI_WORK"' EXIT
 CLI="$CLI_WORK/AgentHarnessCLI.app"
@@ -80,10 +90,12 @@ plutil -insert CFBundleIdentifier -string org.telegram.agent-harness "$CLI/Conte
 plutil -insert CFBundlePackageType -string APPL "$CLI/Contents/Info.plist"
 plutil -insert CFBundleVersion -string "$GOLDEN_BUILD" "$CLI/Contents/Info.plist"
 plutil -insert DictatorGoldenChannel -string "${HARNESS_FEED:-beta}" "$CLI/Contents/Info.plist"
-plutil -insert NSCalendarsFullAccessUsageDescription -string "$(plutil -extract NSCalendarsFullAccessUsageDescription raw App/Info.plist)" "$CLI/Contents/Info.plist"
+for key in NSCalendarsFullAccessUsageDescription NSRemindersFullAccessUsageDescription NSContactsUsageDescription NSAppleEventsUsageDescription; do
+  plutil -insert "$key" -string "$(plutil -extract "$key" raw App/Info.plist)" "$CLI/Contents/Info.plist"
+done
 embed_compiler "$CLI"
 embed_golden_decoder "$CLI"
-CATALOG="../../packages/LocalAgent/Sources/LocalAgent/Resources/telegram-tools.json"
+CATALOG="Packages/LocalAgent/Sources/LocalAgent/Resources/telegram-tools.json"
 [ -f "$CATALOG" ] || CATALOG="Resources/telegram-tools.json"
 cp "$CATALOG" bin/telegram-tools.json
 rm -rf bin/plugins
@@ -112,6 +124,7 @@ done
 cp "$AGENT_DESKTOP_LICENSE" bin/agent-desktop-LICENSE
 mkdir -p "$CLI/Contents/Resources"
 embed_google_client "$CLI"
+copy_usage_strings "$CLI"
 for bundle in "$BIN_DIR"/*.bundle; do
   cp -R "$bundle" "$CLI/Contents/Resources/"
 done
@@ -136,7 +149,7 @@ if [ -n "$COMMIT" ] && [ -n "$(git status --porcelain --untracked-files=no 2>/de
   COMMIT="$COMMIT+"
 fi
 /usr/libexec/PlistBuddy -c "Add :DictatorCommit string ${COMMIT:-unknown}" -c "Add :DictatorBuilt string $(date -u +%Y-%m-%dT%H:%M:%SZ)" -c "Add :DictatorConfiguration string $CONFIG" "$STAGED/Contents/Info.plist"
-xcrun actool "$PWD/App/Teleharness.icon" "$PWD/App/TGUIKit.xcassets" \
+xcrun actool "$PWD/App/Teleharness.icon" \
   --compile "$PWD/$STAGED/Contents/Resources" \
   --platform macosx \
   --target-device mac \
@@ -160,13 +173,7 @@ codesign --force --sign "$IDENTITY" --identifier org.telegram.agent-harness.setu
 for bundle in "$BIN_DIR"/*.bundle; do
   cp -R "$bundle" "$STAGED/Contents/Resources/$(basename "$bundle")"
 done
-for localization in Sources/AgentHarnessApp/Resources/*.lproj; do
-  language="$(basename "$localization")"
-  mkdir -p "$STAGED/Contents/Resources/$language"
-  if [ -f "$localization/InfoPlist.strings" ]; then
-    cp "$localization/InfoPlist.strings" "$STAGED/Contents/Resources/$language/InfoPlist.strings"
-  fi
-done
+copy_usage_strings "$STAGED"
 cp bin/telegram-tools.json "$STAGED/Contents/Resources/telegram-tools.json"
 cp -R plugins "$STAGED/Contents/Resources/plugins"
 cp bin/agent-desktop bin/agent-desktop-macos-helper "$STAGED/Contents/MacOS/"

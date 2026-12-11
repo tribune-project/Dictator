@@ -53,6 +53,9 @@ public struct VMCommandResult: Equatable {
 
 extension Harness {
     private func runInVM(_ action: String, _ params: [String: Any], timeout: TimeInterval) -> Result<String, HarnessFailure> {
+        if let config = try? loadConfig(), config.isRemoteBackend {
+            return .failure(HarnessFailure(HarnessError.notAvailableRemote(.vmAction("\(action)"))))
+        }
         guard widgetRunner.isAppConnected else {
             return .failure(HarnessFailure(isRunning ? "the VM isn't ready yet" : "start the agent first"))
         }
@@ -65,6 +68,9 @@ extension Harness {
     }
 
     func runIntegrity(_ mode: String, input: Data?) -> Result<String, HarnessFailure> {
+        if let config = try? loadConfig(), config.isRemoteBackend {
+            return .failure(HarnessFailure(HarnessError.notAvailableRemote(.guardian)))
+        }
         guard guardianRunner.isAppConnected else {
             return .failure(HarnessFailure(isRunning ? "the VM isn't ready yet" : "start the agent first"))
         }
@@ -91,8 +97,11 @@ extension Harness {
         if let remembered = rememberedAnswer(confirmation) {
             return remembered
         }
-        switch broker.approve(title: confirmation.title, text: text, account: chat) {
+        switch broker.approve(title: confirmation.title, text: text, account: chat, always: confirmation.memoryKey != nil && !isLockdown ? CoreL10n.tr("telegramBotConfirm.always.allow") : nil) {
         case .allowed:
+            return true
+        case .alwaysAllowed:
+            rememberedAnswers.remember(confirmation, allowed: true)
             return true
         case .declined:
             return false
@@ -100,6 +109,26 @@ extension Harness {
             return nil
         case .unavailable:
             return confirmMacScript(confirmation)
+        }
+    }
+
+    public func rememberAnswer(_ confirmation: MacConfirmation, allowed: Bool) {
+        if MacMCPServers.remembers(confirmation.script) {
+            let saved = allowed ? macMCP.alwaysAllow(confirmation) : macMCP.neverAllow(confirmation)
+            if saved || allowed {
+                return
+            }
+        }
+        rememberedAnswers.remember(confirmation, allowed: allowed)
+    }
+
+    func moveRememberedToolRefusalsToPlugins() {
+        for entry in rememberedAnswers.all where !entry.allowed && entry.script.hasPrefix("mcp:") {
+            let confirmation = MacConfirmation(script: entry.script, title: entry.title, text: "")
+            guard confirmation.memoryKey == entry.key, macMCP.neverAllow(confirmation) else {
+                continue
+            }
+            try? rememberedAnswers.forget(entry.key)
         }
     }
 
@@ -138,7 +167,7 @@ extension Harness {
             return nil
         }
         switch broker.approve(title: CoreL10n.tr("injectionGuard.integrity.keep"), text: text, account: chat) {
-        case .allowed:
+        case .allowed, .alwaysAllowed:
             return true
         case .declined, .unanswered:
             return false

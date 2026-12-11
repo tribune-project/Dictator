@@ -190,13 +190,13 @@ public enum ClientPeer {
             return verdict
         }
         lock.unlock()
-        var verdict = ClientPeerVerdict.stranger
         var code: SecCode?
-        if SecCodeCopyGuestWithAttributes(nil, [kSecGuestAttributeAudit: tokenData] as CFDictionary, [], &code) == errSecSuccess, let code {
-            let released = satisfies(code, developerIDRequirement)
-            let signed = satisfies(code, identity)
-            verdict = ClientPeer.verdict(signed: signed, current: signed && satisfies(code, requirement), released: released, signing: released ? signing(code) : nil, setupTool: !signed && satisfies(code, setupRequirement))
+        guard SecCodeCopyGuestWithAttributes(nil, [kSecGuestAttributeAudit: tokenData] as CFDictionary, [], &code) == errSecSuccess, let code else {
+            return .stranger
         }
+        let released = satisfies(code, developerIDRequirement)
+        let signed = satisfies(code, identity)
+        let verdict = ClientPeer.verdict(signed: signed, current: signed && satisfies(code, requirement), released: released, signing: released ? signing(code) : nil, setupTool: !signed && satisfies(code, setupRequirement))
         lock.lock()
         if verdicts.count > 64 {
             verdicts.removeAll()
@@ -248,6 +248,22 @@ public enum ClientPeer {
         }
         let entitlements = facts[kSecCodeInfoEntitlementsDict as String] as? [String: Any] ?? [:]
         return ClientPeerSigning(flags: flags.uint32Value, debuggable: entitlements[debuggableEntitlement] as? Bool == true)
+    }
+
+    public static let telegramIdentity = "anchor apple generic and identifier \"ru.keepcoder.Telegram\" and \(signer)"
+
+    public static func isTelegramApp(_ pid: Int32) -> Bool {
+        if isOverridden || !isSelfTeamSigned {
+            return true
+        }
+        guard pid > 0 else {
+            return false
+        }
+        var code: SecCode?
+        guard SecCodeCopyGuestWithAttributes(nil, [kSecGuestAttributePid: NSNumber(value: pid)] as CFDictionary, [], &code) == errSecSuccess, let code else {
+            return false
+        }
+        return satisfies(code, telegramIdentity)
     }
 
     public static func pid(_ fd: Int32) -> Int32 {

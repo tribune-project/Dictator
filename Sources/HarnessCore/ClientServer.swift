@@ -48,6 +48,8 @@ public struct ClientHooks {
     public var setLockdown: (Bool) -> Result<Bool, HarnessFailure> = { _ in .failure(HarnessFailure("Lockdown Mode can't be changed in this mode")) }
     public var permissionFiles: () -> PermissionFiles? = { nil }
     public var confirm: (MacConfirmation) -> Bool = { _ in false }
+    public var isTelegramApp: (Int32) -> Bool = { ClientPeer.isTelegramApp($0) }
+    public var permissionsChanged: () -> Void = {}
 
     public init(
         link: @escaping () -> AgentLink?,
@@ -134,8 +136,7 @@ public final class ClientServer {
         self.init(socketURL: socketURL, hooks: ClientHooks(link: { link }, status: { ["model": model] }), journal: journal, broker: broker)
     }
 
-    public func start() throws {
-        let path = socketURL.path
+    static func listen(path: String) throws -> Int32 {
         unlink(path)
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw HarnessError.virtualMachine("socket() failed: \(errno)") }
@@ -153,11 +154,17 @@ public final class ClientServer {
         let bound = withUnsafePointer(to: &address) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
         }
-        guard bound == 0, listen(fd, 16) == 0 else {
+        guard bound == 0, Darwin.listen(fd, 16) == 0 else {
             close(fd)
             throw HarnessError.virtualMachine("cannot listen on \(path): \(String(cString: strerror(errno)))")
         }
         chmod(path, 0o600)
+        return fd
+    }
+
+    public func start() throws {
+        let path = socketURL.path
+        let fd = try ClientServer.listen(path: path)
         listenFd = fd
         Thread.detachNewThread { [weak self] in
             self?.acceptLoop(fd)
@@ -721,7 +728,7 @@ public final class ClientServer {
         let forwarded = object["forwarded"] as? Bool == true
         let words = ClientServer.guardWords(object["own"], typed: text, transcript: transcript, forwarded: forwarded)
         var attached = false
-        switch UploadStore.parse(object["files"], transfer: transfer) {
+        switch UploadStore.parse(object["files"], transfer: transfer, language: object["ui_language"] as? String) {
         case let .success(files) where !files.isEmpty:
             attached = true
             guard let uploads else {
@@ -740,7 +747,7 @@ public final class ClientServer {
         case .success:
             break
         case let .failure(error):
-            writer.respondJSON(status: 413, ["error": error.message])
+            writer.respondJSON(status: 413, ["error": error.localizedMessage, "retry_inline": error.retryable])
             return
         }
         guard !text.isEmpty else {

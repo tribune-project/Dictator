@@ -180,7 +180,7 @@ extension Harness {
             let link = self.currentLink
             self.stateLock.unlock()
             let upcoming = bot?.upcomingChat
-            var keys = TelegramBotRunner.chats.union(bot?.turnChat.map { [$0] } ?? [])
+            var keys = TelegramBotRunner.chats.union(bot?.turnChat.map { [$0] } ?? []).union(link?.runningKeys.filter { TelegramBotRunner.isGroupChat($0) || TelegramBotRunner.isTopicChat($0) } ?? [])
             if let upcoming {
                 keys.insert(upcoming)
             }
@@ -252,12 +252,18 @@ extension Harness {
             self.stateLock.unlock()
             _ = link?.cancel(chat: key, dropQueued: true, upcoming: false)
         }
+        bot.designChange = { [weak self] chat in
+            self?.designChanges.take(chat: chat)
+        }
+        bot.designHistory = { [weak self] action, screen in
+            self?.designHistory(action, screen: screen) ?? .failure(HarnessFailure(CoreL10n.message("harness.TelegramBot.dictator.is.shutting.down")))
+        }
         bot.sendToChat = { [weak self] chat, text in
             self?.sendFromTelegramBot(chat: chat, text: text) ?? .failure(HarnessFailure(CoreL10n.message("harness.TelegramBot.dictator.is.shutting.down")))
         }
         tasks.divert = { [weak bot] chat, text in
             guard TelegramBotRunner.isBotChat(chat) else { return false }
-            bot?.deliver(text)
+            bot?.deliver(text, chat: chat)
             return true
         }
         tasks.divertDelivery = { [weak bot] params in

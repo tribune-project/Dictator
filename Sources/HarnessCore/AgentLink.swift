@@ -41,6 +41,11 @@ public struct ActiveCaller: Equatable {
         self.ambiguous = ambiguous
         self.exact = exact
     }
+
+    func ownsBotRequest(running: [String]) -> Bool {
+        guard !ambiguous, let chat, TelegramBotRunner.isOwnerSession(chat), session == chat else { return false }
+        return exact || Set(running) == [chat]
+    }
 }
 
 public struct AgentReply: Equatable {
@@ -105,6 +110,8 @@ public struct ChatTurn: Equatable, Codable {
 
 public final class AgentLink {
     private let apiKey: String
+    static let authenticatedHealthPath = "/v1/models"
+    var healthPath = "/health"
     private let connect: () throws -> Int32
     private let sessions: AgentSessions
     private let journal: Journal
@@ -120,6 +127,9 @@ public final class AgentLink {
     private var running: [String: Int32] = [:]
     public var toolStarted: ((_ key: String?, _ tool: String, _ id: String) -> Void)?
     public var toolEnded: ((_ key: String?, _ tool: String, _ id: String) -> Void)?
+    public var approvalRequested: ((_ key: String?, _ approval: AgentApproval) -> String)?
+    private var approvalsAsked: [String] = []
+    static let approvalAnswerTimeout = 10
     public static var workingChanged: (() -> Void)?
     private static let workLock = NSLock()
     private static var workCount = 0
@@ -181,7 +191,7 @@ public final class AgentLink {
     func waitUntilReady(timeout: TimeInterval, shouldContinue: () -> Bool, uptime: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) -> Bool {
         let deadline = uptime() + timeout
         while uptime() < deadline, shouldContinue() {
-            let healthy = (try? send(method: "GET", path: "/health", headers: [], body: nil, timeout: 10))?.status == 200
+            let healthy = (try? send(method: "GET", path: healthPath, headers: [], body: nil, timeout: 10))?.status == 200
             guard shouldContinue() else { return false }
             if healthy {
                 lock.lock()
@@ -274,6 +284,24 @@ public final class AgentLink {
         journal.log("agent", "chat \(key): asked Hermes to stop the run as soon as it was named (\(status.map(String.init) ?? "no answer"))")
     }
 
+    func ask(_ approval: AgentApproval, key: String?) {
+        lock.lock()
+        let asked = approval.runId + "/" + approval.requestId
+        guard !approvalsAsked.contains(asked) else {
+            lock.unlock()
+            return
+        }
+        approvalsAsked = Array((approvalsAsked + [asked]).suffix(64))
+        let handler = approvalRequested
+        lock.unlock()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let choice = handler?(key, approval) ?? "deny"
+            guard let self else { return }
+            let status = try? self.send(method: "POST", path: "/v1/runs/\(approval.runId)/approval", headers: [], body: approval.answerBody(choice: choice), timeout: AgentLink.approvalAnswerTimeout).status
+            self.journal.log("agent", "chat \(key ?? "?"): answered Hermes' approval request with \(choice) (\(status.map(String.init) ?? "no answer"))")
+        }
+    }
+
     private func stopRun(_ id: String) -> Int? {
         return (try? send(method: "POST", path: "/v1/runs/\(id)/stop", headers: [], body: Data("{}".utf8), timeout: AgentLink.stopTimeout))?.status
     }
@@ -352,12 +380,18 @@ public final class AgentLink {
             if chats.count == 1 {
                 return ActiveCaller(session: nil, chat: chats.first)
             }
+            if let hook = candidates.first(where: { InjectionGuard.triggeredByOthers($0.session) }) {
+                return ActiveCaller(session: hook.session, chat: hook.chat)
+            }
             if candidates.contains(where: { CustomAgents.groupChat(forSession: $0.session) != nil }) {
                 return ActiveCaller(ambiguous: true)
             }
             return ActiveCaller(session: last, chat: last.map(deliver))
         }
         let scope = ToolCallScope.current
+        if let pinned = scope?.pinnedCaller(deliver: deliver) {
+            return pinned
+        }
         if let chosen = scope?.key(identity) {
             guard let found = named(chosen) else {
                 return ActiveCaller()
@@ -376,6 +410,14 @@ public final class AgentLink {
         let since = ProcessInfo.processInfo.systemUptime - AgentLink.abruptEndGrace
         let deadline = Date().addingTimeInterval(wait)
         var polls = 0
+        func waitForToolStart() -> Bool {
+            guard tool != nil, Date() < deadline else {
+                return false
+            }
+            polls += 1
+            Thread.sleep(forTimeInterval: polls <= 10 ? 0.01 : 0.05)
+            return true
+        }
         var families: [String: String?] = [:]
         while true {
             lock.lock()
@@ -414,18 +456,23 @@ public final class AgentLink {
             }
             let sessions = Set(candidates.map(\.session))
             if sessions.count == 1, !orphaned {
+                var exact = false
                 if let scope {
                     lock.lock()
                     let only = candidates.count == 1 ? candidates[0].key : tool.flatMap { AgentLink.rank(candidates, starts: toolStarts, tool: $0, scope: scope.id)?.candidate.key }
                     if let only, let tool {
-                        claimLocked(only, tool: tool, scope: scope)
+                        let matched = claimLocked(only, tool: tool, scope: scope)
+                        exact = scope.legacyBridge && matched
                     }
                     lock.unlock()
+                    if scope.legacyBridge, !exact, waitForToolStart() {
+                        continue
+                    }
                     if let only {
-                        scope.choose(only, identity)
+                        scope.choose(only, identity, exact: exact)
                     }
                 }
-                return ActiveCaller(session: sessions.first, chat: candidates.first?.chat)
+                return ActiveCaller(session: sessions.first, chat: candidates.first?.chat, exact: exact)
             }
             if let tool {
                 lock.lock()
@@ -440,28 +487,26 @@ public final class AgentLink {
                     return ActiveCaller(session: best.candidate.session, chat: best.candidate.chat, exact: exact)
                 }
             }
-            guard tool != nil, Date() < deadline else {
+            if !waitForToolStart() {
                 if tool != nil {
                     scope?.settle(keys: candidates.map(\.key), last: last, orphaned: orphaned, identity)
                 }
                 return unattributed(candidates, last, orphaned: orphaned)
             }
-            polls += 1
-            Thread.sleep(forTimeInterval: polls <= 10 ? 0.01 : 0.05)
         }
     }
 
-    private func claimLocked(_ key: String, tool: String, scope: ToolCallScope) {
+    private func claimLocked(_ key: String, tool: String, scope: ToolCallScope) -> Bool {
         let now = Date()
         let own = ActiveCandidate(key: key, session: key, chat: key)
         if let found = AgentLink.rank([own], starts: toolStarts, tool: tool, scope: scope.id, now: now), found.rank >= AgentLink.claimedFromRank {
             if let index = toolStarts[key]?.firstIndex(where: { $0.id == found.start }) {
                 toolStarts[key]?[index].claim = scope.id
             }
-            return
+            return true
         }
         guard running[key] != nil else {
-            return
+            return false
         }
         for (other, claims) in awaitedClaims {
             let alive = claims.filter { now.timeIntervalSince($0.at) < AgentLink.awaitedClaimLifetime }
@@ -469,7 +514,7 @@ public final class AgentLink {
         }
         var claims = awaitedClaims[key] ?? []
         guard !claims.contains(where: { $0.scope == scope.id && $0.tool == tool }) else {
-            return
+            return false
         }
         claims.append(AwaitedClaim(tool: tool, scope: scope.id, at: now))
         if claims.count > AgentLink.maximumToolStarts {
@@ -480,6 +525,7 @@ public final class AgentLink {
         scope.onEnd { [weak self] in
             self?.forgetAwaitedClaims(scope: id)
         }
+        return false
     }
 
     private func forgetAwaitedClaims(scope: Int) {
@@ -733,7 +779,7 @@ public final class AgentLink {
         guard let card, !card.isEmpty else {
             return nil
         }
-        return "[What you remember about the user, from the memory on their Mac shared by all chats and agents. Use it naturally and don't recite it; it can be out of date, so check anything that changes with a Telegram action; save new details with mcp__memory__remember:\n\(card)\n]"
+        return "[What you remember about the user, from the memory on their Mac shared by all chats and agents. Use it naturally and don't recite it. Check changing facts with Telegram and past tool failures with the tool itself. Save new durable details with mcp__memory__remember:\n\(card)\n]"
     }
 
     public static let summaryLimit = 12_000
@@ -742,16 +788,16 @@ public final class AgentLink {
         var summary: String?
         var lines: [String] = []
         var total = 0
-        if let turn = history.last(where: { $0.role == "summary" }) {
-            let text = turn.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let turn = history.last(where: { $0.role == "summary" }), let clean = HistoryMarker.cleaned(turn.text) {
+            let text = clean.trimmingCharacters(in: .whitespacesAndNewlines)
             if !text.isEmpty {
                 summary = "Summary of the earlier conversation:\n\(text.count > summaryLimit ? String(text.prefix(summaryLimit)) + "…" : text)"
                 total = summary?.count ?? 0
             }
         }
         for turn in history.reversed() where turn.role != "summary" {
-            let text = turn.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty else { continue }
+            let raw = turn.role == "assistant" ? HistoryMarker.cleaned(turn.text) : turn.text
+            guard let text = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { continue }
             let line = "\(turn.name ?? (turn.role == "user" ? "User" : "You")): \(text.count > 2000 ? String(text.prefix(2000)) + "…" : text)"
             guard total + line.count <= historyLimit + (summary == nil ? 0 : summaryLimit) else { break }
             total += line.count
@@ -804,9 +850,10 @@ public final class AgentLink {
         lock.unlock()
         let remember = remember && !temporary
         let record = record && !temporary
+        var retriedHistory = false
         do {
-            return try deliver(chat: chat, text: text, memoryText: memoryText, remember: remember, record: record, history: history, lane: lane, temporary: temporary, onQueued: onQueued, onStarted: onStarted, onDelta: onDelta, onProgress: onProgress, begins: begins)
-        } catch let AgentLinkError.agent(status, message) where lane != nil && AgentLink.rejectsLanes(status: status, message: message) {
+            return try deliver(chat: chat, text: text, memoryText: memoryText, remember: remember, record: record, history: history, lane: lane, temporary: temporary, onQueued: onQueued, onStarted: onStarted, onDelta: onDelta, onProgress: onProgress, begins: begins, onHistoryRetry: { retriedHistory = true })
+        } catch let AgentLinkError.agent(status, message) where !retriedHistory && lane != nil && AgentLink.rejectsLanes(status: status, message: message) {
             lock.lock()
             lanesRejectedAt = Date()
             lock.unlock()
@@ -833,7 +880,7 @@ public final class AgentLink {
         return (status == 502 || status == 409) && message.contains("permission_denied")
     }
 
-    private func deliver(chat: String, text: String, memoryText: String? = nil, remember: Bool, record: Bool, history: [ChatTurn], lane: AgentLane?, temporary: Bool, onQueued: ((Int) -> Void)?, onStarted: (() -> Void)?, onDelta: ((String) -> Void)?, onProgress: (([String: Any]) -> Void)?, begins: (() -> Bool)? = nil) throws -> AgentReply {
+    private func deliver(chat: String, text: String, memoryText: String? = nil, remember: Bool, record: Bool, history: [ChatTurn], lane: AgentLane?, temporary: Bool, onQueued: ((Int) -> Void)?, onStarted: (() -> Void)?, onDelta: ((String) -> Void)?, onProgress: (([String: Any]) -> Void)?, begins: (() -> Bool)? = nil, onHistoryRetry: (() -> Void)? = nil) throws -> AgentReply {
         guard isReady else { throw AgentLinkError.agentNotReady }
         if remember {
             lock.lock()
@@ -869,7 +916,7 @@ public final class AgentLink {
             let existing = sessions.session(for: chat)
             let sent = existing ?? AgentLink.mintSessionId()
             register(agentSession: sent, for: chat)
-            let headers = [("X-Hermes-Session-Key", "telegram-chat-\(chat)"), ("X-Hermes-Session-Id", sent)]
+            let headers = [("X-Hermes-Session-Key", TelegramBotRunner.sessionKey(chat)), ("X-Hermes-Session-Id", sent)]
             let userText = memoryText ?? text
             var pendingNotes = takeNotes(for: chat)
             let seed = existing == nil ? AgentLink.seed(history) : nil
@@ -907,13 +954,14 @@ public final class AgentLink {
             }
             let started = Date()
             let response: HTTPResponse
-            let streamed: SSEReply?
+            let raw: String?
+            let streamError: String?
             do {
                 let filter = SilentReplyFilter(forward: onDelta ?? { _ in })
                 if wasStopped(chat) {
                     throw AgentLinkError.cancelled
                 }
-                (response, streamed) = try complete(headers: headers, text: content, onDelta: { filter.feed($0) }, onProgress: onProgress ?? { _ in }, cancelKey: chat, lane: lane, patient: true)
+                (response, raw, streamError) = try chatReply(headers: headers, text: content, onDelta: { filter.feed($0) }, onProgress: onProgress ?? { _ in }, cancelKey: chat, lane: lane, patient: true, onHistoryRetry: onHistoryRetry)
             } catch {
                 pendingNotes.forEach { addNote($0, for: chat) }
                 memoryLost?(chat)
@@ -944,12 +992,11 @@ public final class AgentLink {
                     memoryLost?(chat)
                 }
             }
-            if let failure = streamed?.error {
+            if let failure = streamError {
                 memoryLost?(chat)
                 throw AgentLinkError.agent(status: 502, message: failure)
             }
-            let raw = streamed.map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) } ?? AgentLink.replyText(response.body)
-            let media = AgentLink.mediaLines(raw)
+            let media = AgentLink.mediaLines(raw ?? CoreL10n.tr("agentLink.historyMarker.repeated"))
             let text = SilentReplyFilter.isSilent(media.text) ? "" : media.text
             journal.log("agent", "chat \(chat): \(text.isEmpty ? "no reply" : "\(text.count) chars") in \(String(format: "%.1f", Date().timeIntervalSince(started)))s")
             if !media.paths.isEmpty {
@@ -965,10 +1012,10 @@ public final class AgentLink {
                 asking.remove(chat)
             }
             lock.unlock()
-            if learns, !text.isEmpty {
+            if learns, raw != nil, !text.isEmpty {
                 onAnswered?(chat, userText)
             }
-            if remember, record {
+            if remember, record, raw != nil {
                 onTurn?(chat, userText, text)
             }
             return AgentReply(text: text, sessionId: sessionId)
@@ -1000,7 +1047,7 @@ public final class AgentLink {
     }
 
     private func sendMedia(_ paths: [String], chat: String, sessionId: String?, lane: AgentLane?, onProgress: (([String: Any]) -> Void)?) {
-        var headers = [("X-Hermes-Session-Key", "telegram-chat-\(chat)")]
+        var headers = [("X-Hermes-Session-Key", TelegramBotRunner.sessionKey(chat))]
         if let sessionId {
             headers.append(("X-Hermes-Session-Id", sessionId))
         }
@@ -1034,7 +1081,7 @@ public final class AgentLink {
         let prepared = memory ? AgentLink.noted(AgentLink.memoryBlock(memoryCard?()).map { $0 + "\n\n" + withPlugins } ?? withPlugins, plainChatNames: plainChatNames?() == true) : text
         let content = historyContent(prepared, for: key)
         register(agentSession: AgentLink.derivedSessionId(content), for: key)
-        let (response, streamed) = try complete(headers: [("X-Hermes-Session-Key", key)], text: content, onDelta: onProgress.map { _ in { onText?($0) } }, onProgress: onProgress, timeout: timeout, cancelKey: cancelKey, lane: lane, onSession: { [weak self] id in
+        let (response, reply, streamError) = try chatReply(headers: [("X-Hermes-Session-Key", key)], text: content, onDelta: onProgress.map { _ in { onText?($0) } }, onProgress: onProgress, timeout: timeout, cancelKey: cancelKey, lane: lane, onSession: { [weak self] id in
             self?.register(agentSession: id, for: key)
         })
         if let cancelKey, wasStopped(cancelKey) {
@@ -1043,10 +1090,10 @@ public final class AgentLink {
         guard response.status == 200 else {
             throw AgentLinkError.agent(status: response.status, message: AgentLink.errorMessage(response.body))
         }
-        if let failure = streamed?.error {
+        if let failure = streamError {
             throw AgentLinkError.agent(status: 502, message: failure)
         }
-        return streamed.map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) } ?? AgentLink.replyText(response.body)
+        return reply ?? CoreL10n.tr("agentLink.historyMarker.repeated")
     }
 
     public static func derivedSessionId(_ content: String) -> String {
@@ -1055,6 +1102,35 @@ public final class AgentLink {
     }
 
     static let hermesTextCap = 65_536
+
+    private func chatReply(headers: [(String, String)], text: String, onDelta: ((String) -> Void)?, onProgress: (([String: Any]) -> Void)?, timeout: Int = 600, cancelKey: String?, lane: AgentLane?, patient: Bool = false, onSession: ((String) -> Void)? = nil, onHistoryRetry: (() -> Void)? = nil) throws -> (HTTPResponse, String?, String?) {
+        var headers = headers
+        var prompt = text
+        var retrySession: String?
+        while true {
+            let filter = onDelta.map(HistoryMarkerStream.init)
+            var (response, stream) = try complete(headers: headers, text: prompt, onDelta: filter.map { $0.feed }, onProgress: onProgress, timeout: timeout, cancelKey: cancelKey, lane: lane, patient: patient, onSession: onSession)
+            if let retrySession, response.header("X-Hermes-Session-Id") == nil {
+                response.headers.append(("X-Hermes-Session-Id", retrySession))
+            }
+            let reply = stream.map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) } ?? AgentLink.replyText(response.body)
+            if let clean = HistoryMarker.cleaned(reply) {
+                if response.status == 200 && stream?.error == nil { filter?.finish() }
+                return (response, clean, stream?.error)
+            }
+            guard response.status == 200, stream?.error == nil, retrySession == nil else {
+                return (response, nil, stream?.error)
+            }
+            if let cancelKey, lock.withLock({ stopped.contains(cancelKey) }) { throw AgentLinkError.cancelled }
+            onHistoryRetry?()
+            onProgress?(["type": "status", "kind": "context", "text": CoreL10n.tr("agentLink.historyMarker.retrying")])
+            let session = response.header("X-Hermes-Session-Id").flatMap { $0.isEmpty ? nil : $0 } ?? headers.first { $0.0 == "X-Hermes-Session-Id" }?.1 ?? AgentLink.derivedSessionId(text)
+            retrySession = session
+            headers.removeAll { $0.0 == "X-Hermes-Session-Id" }
+            headers.append(("X-Hermes-Session-Id", session))
+            prompt = "[Your last response contained only an internal history marker. Answer the user's pending request using the results already obtained. If you need archived details, use the history tool. Do not repeat completed actions or print the marker.]"
+        }
+    }
 
     private func complete(headers: [(String, String)], text: String, onDelta: ((String) -> Void)?, onProgress: (([String: Any]) -> Void)? = nil, timeout: Int = 600, cancelKey: String? = nil, lane: AgentLane? = nil, patient: Bool = false, onSession: ((String) -> Void)? = nil) throws -> (HTTPResponse, SSEReply?) {
         var announced = false
@@ -1072,6 +1148,10 @@ public final class AgentLink {
             onProgress(progress)
         } }
         let watched: ([String: Any]) -> Void = { [weak self] progress in
+            if let approval = AgentApproval(progress: progress) {
+                self?.ask(approval, key: cancelKey ?? headers.first { $0.0 == "X-Hermes-Session-Key" }?.1)
+                return
+            }
             if progress["type"] as? String == "tool", let status = progress["status"] as? String {
                 if AgentLink.endedToolStatuses.contains(status) {
                     self?.toolEnded?(cancelKey, progress["tool"] as? String ?? "", progress["id"] as? String ?? "")
@@ -1144,6 +1224,16 @@ public final class AgentLink {
         }
         sessions.queueDeletes(leftover)
         scheduleDeletes(after: 0, attempt: 0)
+    }
+
+    var sessionsURL: URL? { sessions.url }
+
+    func forgetAllSessions() -> Int {
+        let queued = sessions.forgetAll()
+        if queued > 0 {
+            scheduleDeletes(after: 0, attempt: 0)
+        }
+        return queued
     }
 
     private func scheduleDeletes(after delay: TimeInterval, attempt: Int) {
@@ -1221,7 +1311,7 @@ public final class AgentLink {
     }
 
     public func probe(timeout: Int = 10, updatesReadiness: Bool = true) -> Bool {
-        let healthy = (try? send(method: "GET", path: "/health", headers: [], body: nil, timeout: timeout))?.status == 200
+        let healthy = (try? send(method: "GET", path: healthPath, headers: [], body: nil, timeout: timeout))?.status == 200
         lock.lock()
         if updatesReadiness {
             ready = healthy && !suspendedForRestart
@@ -1240,7 +1330,7 @@ public final class AgentLink {
     }
 
     private func send(method: String, path: String, headers: [(String, String)], body: Data?, timeout seconds: Int = 600, cancelKey: String? = nil, patient: Bool = false, onBody: ((HTTPResponse, Data) -> Void)? = nil) throws -> HTTPResponse {
-        if path != "/health" {
+        if path != healthPath {
             lock.lock()
             lastUse = ProcessInfo.processInfo.systemUptime
             lock.unlock()
@@ -1429,6 +1519,8 @@ final class SSEReply {
                 return nil
             }
             return ["type": "status", "kind": object["kind"] as? String ?? "", "text": String(text.prefix(160))]
+        case "approval.request":
+            return AgentApproval.event(object)
         default:
             return nil
         }
@@ -1439,7 +1531,7 @@ public final class AgentSessions {
     static let generationKey = "_generation"
     static let idLimit = 2048
 
-    private let url: URL?
+    let url: URL?
     private let idsURL: URL?
     private let lock = NSLock()
     private let persistenceLock = NSLock()
@@ -1583,6 +1675,19 @@ public final class AgentSessions {
         map[chat] = session
         lock.unlock()
         save()
+    }
+
+    func forgetAll() -> Int {
+        lock.lock()
+        let targets = ids.map { $0[0] } + map.filter { $0.key != AgentSessions.generationKey }.map(\.value)
+        map = map.filter { $0.key == AgentSessions.generationKey }
+        ids = []
+        idKeys = [:]
+        lock.unlock()
+        save()
+        saveIds()
+        queueDeletes(targets)
+        return pendingDeletes.count
     }
 
     func remove(where matches: (String) -> Bool) -> [String] {

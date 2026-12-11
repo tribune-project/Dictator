@@ -62,6 +62,11 @@ public final class Harness {
     var pendingDiskPlugins = PendingDiskPlugins(url: nil)
     var defaultBatchFailed = false
     var currentProxy: ProxyServer?
+    var remoteListener: RemoteProxyListener?
+    var remoteTunnel: SSHTunnelSupervisor?
+    var remoteAgentSocketOverride: String?
+    var remoteStopCompletion: ((Result<Void, Error>) -> Void)?
+    var remoteBooted = false
     var phaseValue: HarnessPhase
     private var detailValue = ""
     private var progressValue: Double?
@@ -78,6 +83,9 @@ public final class Harness {
     private var clientServers: [ClientServer] = []
     private let clientServersLock = NSLock()
     private var controlGeneration = 0
+    private var sharedControlStarted = false
+    private var sharedControlDesired = false
+    private var sharedControlFailed = false
     private var signalSources: [DispatchSourceSignal] = []
     public var handlesSignals = true
     public var confirmMacScript: (MacConfirmation) -> Bool = { _ in false }
@@ -85,6 +93,7 @@ public final class Harness {
     public let integrity = IntegrityWatch()
     public let guardianRunner: ActionBroker
     public var onCredentialsChanged: (() -> Void)?
+    public var onTelegramPermissionsChanged: (() -> Void)?
     public var onPhaseChange: (() -> Void)?
     public var onPluginInstallProgress: ((PluginInstallProgress?) -> Void)?
     public var onPairingChanged: (() -> Void)?
@@ -93,16 +102,39 @@ public final class Harness {
     public var onRestartRequested: (() -> Void)?
     public var keyValidator = LLMKeyValidator()
     public let modelEffortStore = ModelEffortStore()
+    public lazy var remoteCredentials = RemoteCredentials(secrets: secrets)
+    public let designModels = DesignModelChoice()
+    public let designChanges = DesignChanges()
+    public lazy var designSheets = DesignCheatSheets(url: paths.root.appendingPathComponent("design-cheatsheet.json"))
     public lazy var chatGPT: ChatGPTAccount = watching(ChatGPTAccount(store: KeychainChatGPTStore(secrets: secrets), journal: journal))
     public lazy var chatGPTSignIn = ChatGPTSignIn(account: chatGPT) { url in Harness.open(url) }
     public let gmail: GoogleAccount
     public lazy var gmailSignIn = GoogleSignIn(account: gmail) { url in Harness.open(url) }
+    private(set) var macApps: [MacAppPlugin: MacAppTools] = [:]
+
+    public func macAppStatus(_ plugin: MacAppPlugin) -> MacAppStatus { macApps[plugin]?.status ?? .disconnected }
+
+    public func connectMacApp(_ plugin: MacAppPlugin, completion: @escaping (Error?) -> Void) {
+        guard let service = macApps[plugin]?.service else { completion(HarnessFailure(plugin.connectMessage)); return }
+        if plugin == .notes {
+            service.permission.requestAccess { error in
+                if error == nil { self.integrations.setMacAppEnabled(plugin, true) }
+                completion(error)
+            }
+        } else {
+            integrations.setMacAppEnabled(plugin, true)
+            if service.permission.access == .granted { completion(nil) } else { service.permission.requestAccess(completion) }
+        }
+    }
+
     public private(set) var macCalendar: MacCalendarTools!
     public let googleCalendar: GoogleAccount
     public let calendarSignIn: GoogleSignIn
     public let telegramAssets = TelegramAssets()
     public lazy var hermesReleases = HermesReleases(cacheURL: paths.root.appendingPathComponent("hermes-release.json"))
-    public lazy var memoryModels: MemoryModelStore = {
+    public lazy var memoryModels = makeMemoryModelStore()
+
+    func makeMemoryModelStore() -> MemoryModelStore {
         let shared = TelegramAssets.folder(TelegramAssets.sharedFolder(paths), name: MemoryModels.assetName, fingerprint: MemoryModels.fingerprint)
         let store = MemoryModelStore(directory: paths.cache.appendingPathComponent("models", isDirectory: true), shared: shared, journal: journal)
         store.onChange = { [weak self] state in
@@ -115,7 +147,7 @@ public final class Harness {
             return self.fetchFromTelegram(MemoryModels.assetName, fingerprint: MemoryModels.fingerprint, progress: progress)
         }
         return store
-    }()
+    }
 
     func fetchFromTelegram(_ name: String, fingerprint: String, stall: TimeInterval = 60, connectWait: TimeInterval = 15, stopped: () -> Bool = { false }, progress: (Int64, Int64) -> Void) -> TelegramAssets.Outcome {
         if !broker.isAppConnected, TelegramAssets.telegramPresent(paths) {
@@ -142,10 +174,11 @@ public final class Harness {
     var configCache: (stamp: String, config: HarnessConfig)?
     private var pluginsCache: (stamp: String, store: PluginStore)?
     private(set) var configReads = 0
+    var storageVolume = VMStorage.Volume.inspect
     var storageMoving = false
     public var onAgentBehind: ((HermesRelease) -> Void)?
     public var onGoogleChanged: (() -> Void)?
-    public lazy var phoneCalls = PhoneCalls(provider: BlandProvider(), secrets: secrets, url: paths.root.appendingPathComponent("phone.json"), journal: journal)
+    public lazy var phoneCalls = PhoneCalls(providers: [BlandProvider(), SpekoProvider()], secrets: secrets, url: paths.root.appendingPathComponent("phone.json"), journal: journal)
 
     public static let provisionStallTimeout: TimeInterval = 600
     public static let provisionAttempts = 3
@@ -170,7 +203,7 @@ public final class Harness {
         self.guardianRunner = ActionBroker(journal: journal, timeouts: [:])
         broker.transfer = FileTransfer.standard(paths: paths)
         broker.transfer?.startSweeping(journal: journal)
-        self.phaseValue = paths.isProvisioned ? .stopped : .notProvisioned
+        self.phaseValue = paths.isProvisioned || ((try? HarnessConfig.load(from: paths.config)) ?? .default).isRemoteBackend ? .stopped : .notProvisioned
         let permissionsURL = paths.telegramPermissions
         broker.policy = { TelegramPermissions.policy(from: permissionsURL) }
         pending = PendingRequests(url: paths.pendingRequests, journal: journal)
@@ -256,6 +289,9 @@ public final class Harness {
         appUsage = UsageLog(url: paths.root.appendingPathComponent("app-usage.json"), journal: journal)
         deepMemory = DeepMemory(stateURL: paths.root.appendingPathComponent("deep-memory.json"), journal: journal) { [weak self] in
             guard let self else { throw AgentLinkError.notConnected }
+            if let config = try? self.loadConfig(), config.isRemoteBackend {
+                throw HarnessError.notAvailableRemote(.deepMemory)
+            }
             self.stateLock.lock()
             let machine = self.currentMachine
             self.stateLock.unlock()
@@ -272,11 +308,20 @@ public final class Harness {
         deepMemory.redact = { [vault] text in
             String(decoding: vault.redact(Data(text.utf8)), as: UTF8.self)
         }
+        let nativeServices: [MacAppService] = [MacReminderTools(store: EventKitReminderStore()), MacContactTools(store: NativeContactStore()), MacNotesTools(store: AppleEventNoteStore())]
         let calendarStore = EventKitCalendarStore()
-        integrations = Integrations(url: paths.root.appendingPathComponent("integrations.json"), journal: journal, googleConfigured: { googleClient() != nil }, macCalendarAuthorized: { calendarStore.access == .fullAccess }, calendarConnectedAt: { [googleCalendar] in googleCalendar.credentials?.connectedAt })
+        integrations = Integrations(url: paths.root.appendingPathComponent("integrations.json"), journal: journal, googleConfigured: { googleClient() != nil }, macAppAuthorized: { plugin in
+            guard let permission = nativeServices.first(where: { $0.plugin == plugin })?.permission else { return false }
+            let access = permission.access
+            return access == .granted || access == .inactive
+        }, macCalendarAuthorized: { calendarStore.access == .fullAccess }, calendarConnectedAt: { [googleCalendar] in googleCalendar.credentials?.connectedAt })
+        for service in nativeServices {
+            macApps[service.plugin] = MacAppTools(service: service, connection: { [weak self] in self?.integrations.macAppConnection(service.plugin) }, confirm: { [weak self] in self?.confirmMacScript($0) ?? false })
+        }
         macCalendar = MacCalendarTools(store: calendarStore, enabledAt: { [weak self] in self?.integrations.macCalendarConnection }, confirm: { [weak self] in self?.confirmMacScript($0) ?? false })
         macMCP = MacMCPServers(url: paths.root.appendingPathComponent("mcp.json"), journal: journal, tokens: MCPTokenStore(secrets: secrets))
         macMCP.addBuiltIns()
+        moveRememberedToolRefusalsToPlugins()
         macMCP.caller = { [weak self] in
             guard let self else {
                 return nil
@@ -841,7 +886,7 @@ public final class Harness {
     }
 
     var idlePhase: HarnessPhase {
-        paths.isProvisioned ? .stopped : .notProvisioned
+        paths.isProvisioned || runsRemoteBackend ? .stopped : .notProvisioned
     }
 
     public var pairingRequested: Bool {
@@ -874,7 +919,11 @@ public final class Harness {
         }
     }
 
-    public var isRunning: Bool { machine != nil }
+    public var isRunning: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return machine != nil || remoteListener != nil
+    }
 
     public var isStopping: Bool { machine?.stopRequested ?? false }
 
@@ -932,7 +981,16 @@ public final class Harness {
             }
             return
         }
-        guard let machine else { return }
+        guard let machine else {
+            if stopRemoteBackend() {
+                if let reason {
+                    setPhase(.failed, reason)
+                } else if phase != .failed {
+                    setPhase(.stopped)
+                }
+            }
+            return
+        }
         machine.stopRequested = true
         if let reason {
             machine.stopFailure = reason
@@ -1135,6 +1193,7 @@ public final class Harness {
             PermissionFiles(telegram: paths.telegramPermissions, telegramMirror: paths.sandboxedTelegramPermissions, mac: paths.macPermissions)
         }
         hooks.confirm = { [weak self] confirmation in self?.confirmMacScript(confirmation) ?? false }
+        hooks.permissionsChanged = { [weak self] in self?.onTelegramPermissionsChanged?() }
         let server = ClientServer(socketURL: paths.agentSocket, hooks: hooks, journal: journal, broker: broker, uploads: uploads, tasks: tasks, automations: automations, agents: agents, integrations: integrations, memory: memory, deepMemory: deepMemory, appUsage: appUsage, groups: groups)
         server.transfer = broker.transfer
         server.appHooks = appHooks
@@ -1171,37 +1230,68 @@ public final class Harness {
         })
         clientServersLock.lock()
         clientServers.append(server)
+        sharedControlDesired = shareWithSandboxedTelegram
+        sharedControlStarted = false
+        sharedControlFailed = false
+        clientServersLock.unlock()
+        if shareWithSandboxedTelegram {
+            ensureSandboxedControlServer()
+        }
+    }
+
+    public func ensureSandboxedControlServer() {
+        guard let shared = paths.sandboxedTelegramSocket else { return }
+        clientServersLock.lock()
+        guard sharedControlDesired, !sharedControlStarted, let primary = clientServers.first else {
+            clientServersLock.unlock()
+            return
+        }
+        sharedControlStarted = true
         let generation = controlGeneration
         clientServersLock.unlock()
-        if shareWithSandboxedTelegram, let shared = paths.sandboxedTelegramSocket {
-            let sharedServer = ClientServer(socketURL: shared, hooks: hooks, journal: journal, broker: broker, uploads: uploads, tasks: tasks, automations: automations, agents: agents, integrations: integrations, memory: memory, deepMemory: deepMemory, appUsage: appUsage, groups: groups, liveTurns: server.liveTurns)
-            sharedServer.transfer = broker.transfer
-            sharedServer.appHooks = appHooks
-            sharedServer.loops = loops
-            sharedServer.toolLearning = toolLearning
-            sharedServer.phrasebook = phrasebook
-            sharedServer.goals = goals
-            sharedServer.updates = updates
-            sharedServer.assets = telegramAssets
-            let journal = self.journal
-            let permissions = paths.telegramPermissions
-            let permissionsMirror = paths.sandboxedTelegramPermissions
-            DispatchQueue.global(qos: .utility).async { [weak self] in
-                if permissionsMirror != nil, !TelegramPermissions.mirror(from: permissions, to: permissionsMirror) {
-                    journal.log("client", "the Telegram rules couldn't be shared with the sandboxed Telegram build")
-                }
-                do {
-                    try sharedServer.start()
-                } catch {
-                    journal.log("client", "no socket for the sandboxed Telegram build (\(error)); it needs Dictator signed with a provisioning profile for the \(HarnessPaths.telegramAppGroup) app group")
-                    return
-                }
-                guard let self, self.keepSharedServer(sharedServer, generation: generation) else {
-                    sharedServer.stop()
-                    return
-                }
+        let sharedServer = ClientServer(socketURL: shared, hooks: primary.hooks, journal: journal, broker: broker, uploads: uploads, tasks: tasks, automations: automations, agents: agents, integrations: integrations, memory: memory, deepMemory: deepMemory, appUsage: appUsage, groups: groups, liveTurns: primary.liveTurns)
+        sharedServer.transfer = broker.transfer
+        sharedServer.appHooks = appHooks
+        sharedServer.loops = loops
+        sharedServer.toolLearning = toolLearning
+        sharedServer.phrasebook = phrasebook
+        sharedServer.goals = goals
+        sharedServer.updates = updates
+        sharedServer.assets = telegramAssets
+        let journal = self.journal
+        let permissions = paths.telegramPermissions
+        let permissionsMirror = paths.sandboxedTelegramPermissions
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            if permissionsMirror != nil, !TelegramPermissions.mirror(from: permissions, to: permissionsMirror) {
+                journal.log("client", "the Telegram rules couldn't be shared with the sandboxed Telegram build")
+            }
+            do {
+                try sharedServer.start()
+            } catch {
+                journal.log("client", "no socket for the sandboxed Telegram build (\(error)); it needs Dictator signed with a provisioning profile for the \(HarnessPaths.telegramAppGroup) app group")
+                self?.clearSharedControlAttempt(generation: generation)
+                return
+            }
+            guard let self, self.keepSharedServer(sharedServer, generation: generation) else {
+                sharedServer.stop()
+                return
             }
         }
+    }
+
+    private func clearSharedControlAttempt(generation: Int) {
+        clientServersLock.lock()
+        if generation == controlGeneration {
+            sharedControlStarted = false
+            sharedControlFailed = true
+        }
+        clientServersLock.unlock()
+    }
+
+    public var reachesSandboxedTelegram: Bool {
+        clientServersLock.lock()
+        defer { clientServersLock.unlock() }
+        return !sharedControlFailed
     }
 
     private func keepSharedServer(_ server: ClientServer, generation: Int) -> Bool {
@@ -1211,6 +1301,7 @@ public final class Harness {
             return false
         }
         clientServers.append(server)
+        sharedControlFailed = false
         return true
     }
 
@@ -1226,8 +1317,14 @@ public final class Harness {
     }
 
     public func installIntegration(id: String) -> Result<Void, HarnessFailure> {
+        if runsRemoteBackend {
+            return .failure(HarnessFailure(HarnessError.notAvailableRemote(.integration(id))))
+        }
         guard let plugin = integrations.find(id) else {
             return .failure(HarnessFailure("no plugin \(id)"))
+        }
+        if let app = MacAppPlugin(rawValue: plugin.id) {
+            return macAppStatus(app) == .connected ? .success(()) : .failure(HarnessFailure(app.connectMessage))
         }
         if plugin.id == "maccalendar" {
             return macCalendar.connected ? .success(()) : .failure(HarnessFailure("Open Dictator → Plugins → Calendar → Connect."))
@@ -1269,6 +1366,7 @@ public final class Harness {
     }
 
     public func stopChildren() {
+        stopRemoteBackend()
         macMCP?.shutdown()
         telegramBot?.shutdown()
         memory?.flush()
@@ -1287,6 +1385,9 @@ public final class Harness {
         let servers = clientServers
         clientServers = []
         controlGeneration += 1
+        sharedControlStarted = false
+        sharedControlDesired = false
+        sharedControlFailed = false
         clientServersLock.unlock()
         servers.forEach { $0.stop() }
         stopSealing()
@@ -1296,6 +1397,7 @@ public final class Harness {
         let config = (try? loadConfig()) ?? .default
         let pairing = pairingState(config)
         let store = plugins
+        let remote = config.isRemoteBackend
         var status: [String: Any] = [
             "phase": phase.rawValue,
             "detail": phaseDetail,
@@ -1310,10 +1412,10 @@ public final class Harness {
             "provisioned": paths.isProvisioned,
             "hasKey": hasModelKey,
             "signInEnded": modelSignInEnded,
-            "plugins": HarnessPlugins.all.filter { store.isInstalled($0.id) }.map(\.id),
-            "voice": store.capabilities.contains("voice"),
+            "plugins": HarnessPlugins.all.filter { !remote && store.isInstalled($0.id) }.map(\.id),
+            "voice": !remote && store.capabilities.contains("voice"),
             "learnUsage": appUsage?.isEnabled ?? false,
-            "deepMemory": store.isInstalled(HarnessPlugins.memoryId) && deepMemory?.isPaused == false,
+            "deepMemory": !remote && store.isInstalled(HarnessPlugins.memoryId) && deepMemory?.isPaused == false,
             "answering": currentLink?.runningCount ?? 0,
             "agentVersion": agentInstall?.label ?? ""
         ]
@@ -1347,6 +1449,9 @@ public final class Harness {
     var diskFailureReported = false
 
     public func transcribe(_ audio: Data, languages: [String] = [], timeout: TimeInterval = 180) -> Result<HarnessTranscript, HarnessFailure> {
+        if let config = try? loadConfig(), config.isRemoteBackend {
+            return .failure(HarnessFailure(HarnessError.notAvailableRemote(.voice)))
+        }
         guard plugins.isInstalled("whisper") else {
             return .failure(HarnessFailure("Voice messages need the Whisper plugin. Install it in Dictator → Plugins."))
         }
@@ -1396,6 +1501,18 @@ public final class Harness {
     }
 
     public func reset() throws {
+        if let config = try? loadConfig(), config.isRemoteBackend {
+            stateLock.lock()
+            let link = remoteListener == nil ? nil : currentLink
+            stateLock.unlock()
+            let live = link?.sessionsURL
+            var queued = link?.forgetAllSessions() ?? 0
+            for url in paths.allRemoteSessions where url != live {
+                queued += AgentSessions(url: url).forgetAll()
+            }
+            journal.log("reset", "chat sessions removed locally; \(queued) Hermes session deletion(s) queued, each sent when its own remote gateway answers; there is no agent disk to reset in remote mode")
+            return
+        }
         try resetDisk()
         journal.log("reset", "agent disk and chat sessions removed; the next run starts from the clean snapshot")
     }
@@ -1436,6 +1553,7 @@ public final class Harness {
             source.setEventHandler { [weak self] in
                 self?.journal.log("app", "received signal \(value) from outside; \(self?.machine == nil ? "quitting" : "stopping the VM")")
                 guard let self, self.machine != nil else {
+                    _ = self?.stopRemoteBackend()
                     self?.journal.flush()
                     exit(130)
                 }

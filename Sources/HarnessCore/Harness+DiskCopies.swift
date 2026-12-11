@@ -21,6 +21,7 @@ public struct VMDiskCopy: Equatable, Hashable {
 
 extension Harness {
     public static let resetCopyLifetime: TimeInterval = 7 * 24 * 60 * 60
+    static let resetCopyLimit = 3
 
     public func diskCopies() -> [VMDiskCopy] {
         return Harness.diskCopies(paths: paths)
@@ -29,6 +30,7 @@ extension Harness {
     static func diskCopies(paths: HarnessPaths) -> [VMDiskCopy] {
         let names = (try? FileManager.default.contentsOfDirectory(atPath: paths.vm.path)) ?? []
         let reserved: Set<String> = [paths.baseDisk.lastPathComponent, paths.disk.lastPathComponent]
+        let resetCopies = Set(resetCopySlots(paths).map(\.lastPathComponent))
         return names.filter { $0.hasSuffix(".raw") && !$0.hasPrefix(".") && !reserved.contains($0) }.sorted().compactMap { name in
             let url = paths.vm.appendingPathComponent(name)
             var info = stat()
@@ -36,12 +38,11 @@ extension Harness {
                 return nil
             }
             let kind: VMDiskCopy.Kind
-            switch name {
-            case paths.diskBackup.lastPathComponent:
+            if resetCopies.contains(name) {
                 kind = .beforeReset
-            case paths.diskBeforeUpdate.lastPathComponent:
+            } else if name == paths.diskBeforeUpdate.lastPathComponent {
                 kind = .beforeUpdate
-            default:
+            } else {
                 kind = .other
             }
             let created = Date(timeIntervalSince1970: TimeInterval(info.st_birthtimespec.tv_sec))
@@ -52,7 +53,7 @@ extension Harness {
             case .beforeReset:
                 removesAt = kept.addingTimeInterval(resetCopyLifetime)
             case .beforeUpdate:
-                removesAt = kept.addingTimeInterval(restorePointLifetime)
+                removesAt = FileManager.default.fileExists(atPath: paths.updateInProgress.path) ? nil : kept.addingTimeInterval(restorePointLifetime)
             case .other:
                 removesAt = nil
             }
@@ -60,13 +61,28 @@ extension Harness {
         }
     }
 
-    static func keepAsResetCopy(_ paths: HarnessPaths, now: Date = Date()) throws {
-        guard rename(paths.disk.path, paths.diskBackup.path) == 0 else {
+    static func resetCopySlots(_ paths: HarnessPaths) -> [URL] {
+        return [paths.diskBackup] + (2 ... resetCopyLimit).map { paths.vm.appendingPathComponent("disk-before-reset-\($0).raw") }
+    }
+
+    static func resetCopyTarget(_ paths: HarnessPaths) -> URL {
+        if let free = resetCopySlots(paths).first(where: { !FileManager.default.fileExists(atPath: $0.path) }) {
+            return free
+        }
+        let newest = diskCopies(paths: paths).filter { $0.kind == .beforeReset }.max { $0.kept < $1.kept }
+        return newest?.url ?? paths.diskBackup
+    }
+
+    @discardableResult
+    static func keepAsResetCopy(_ paths: HarnessPaths, now: Date = Date()) throws -> URL {
+        let target = resetCopyTarget(paths)
+        guard rename(paths.disk.path, target.path) == 0 else {
             let code = errno
             let error = NSError(domain: NSPOSIXErrorDomain, code: Int(code))
             throw HarnessFailure(CoreL10n.message("diskCopies.couldNotKeepPreviousDisk", error.localizedDescription))
         }
-        markKept(paths.diskBackup, now: now)
+        markKept(target, now: now)
+        return target
     }
 
     static func markKept(_ url: URL, now: Date = Date()) {
@@ -77,7 +93,7 @@ extension Harness {
         guard let copy = diskCopies().first(where: { $0.url.standardizedFileURL == url.standardizedFileURL }) else {
             return .failure(HarnessFailure(CoreL10n.message("diskCopies.this.copy.is.already.gone")))
         }
-        if copy.kind == .beforeUpdate, isRunningUpdate {
+        if copy.kind == .beforeUpdate, isRunningUpdate || hasPendingUpdateRecovery {
             return .failure(HarnessFailure(CoreL10n.message("diskCopies.an.agent.update.is.using.this.copy")))
         }
         do {
@@ -93,7 +109,7 @@ extension Harness {
         guard !isRunning else {
             return .failure(HarnessFailure(CoreL10n.message("diskCopies.stop.the.agent.before.putting.a.disk.back")))
         }
-        guard !isRunningUpdate else {
+        guard !isRunningUpdate, !hasPendingUpdateRecovery else {
             return .failure(HarnessFailure(CoreL10n.message("diskCopies.an.agent.update.is.using.this.copy")))
         }
         guard let copy = diskCopies().first(where: { $0.url.standardizedFileURL == url.standardizedFileURL }) else {

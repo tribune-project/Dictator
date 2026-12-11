@@ -17,6 +17,37 @@ final class ToolSchemasTests: XCTestCase {
         XCTAssertFalse(text.contains("\"maximum\""))
     }
 
+    func testChatReadsExplainHowToIdentifyTheRequestedChat() throws {
+        let served = try XCTUnwrap(ToolCatalog.service("telegram")?.json["tools"] as? [[String: Any]])
+        for guide in [GuestFiles.soul(config: .default), GuestFiles.handbook(config: .default)] {
+            XCTAssertTrue(guide.contains("mcp__telegram__read_messages"))
+            XCTAssertTrue(guide.contains("mcp__telegram__search_chats"))
+        }
+        for name in ["read_messages", "get_messages", "search_messages", "message_context", "chat_info"] {
+            let tool = try XCTUnwrap(served.first { $0["name"] as? String == name }, name)
+            let description = try XCTUnwrap(tool["description"] as? String)
+            for detail in ["title", "@username", "id", "type", "search_chats", "user's request"] {
+                XCTAssertTrue(description.contains(detail), "\(name) should mention \(detail)")
+            }
+        }
+    }
+
+    func testReadAndSearchServeTheSameHistoryFilters() throws {
+        let tools = try XCTUnwrap(ToolCatalog.service("telegram")?.json["tools"] as? [[String: Any]])
+        for name in ["read_messages", "search_messages"] {
+            let tool = try XCTUnwrap(tools.first { $0["name"] as? String == name })
+            let schema = try XCTUnwrap(tool["inputSchema"] as? [String: Any])
+            let fields = try XCTUnwrap(schema["properties"] as? [String: [String: Any]])
+            for key in ["since", "until", "from", "forwarded", "forwarded_from"] { XCTAssertEqual(fields[key]?["type"] as? String, "string") }
+            XCTAssertEqual(fields["forwarded"]?["enum"] as? [String], ["only", "exclude"])
+            XCTAssertEqual(fields["types"]?["type"] as? String, "array")
+            let items = try XCTUnwrap(fields["types"]?["items"] as? [String: Any])
+            XCTAssertEqual(items["enum"] as? [String], ["text", "photo", "video", "voice", "audio", "file", "link", "sticker", "poll"])
+            XCTAssertTrue((tool["description"] as? String)?.contains("500") == true)
+            XCTAssertTrue((fields["chat"]?["description"] as? String)?.contains("title") == true)
+        }
+    }
+
     func testUnreadChatsTakesTrueForMessagesAndBatchTakesTheUsualAliases() throws {
         let served = try XCTUnwrap(ToolCatalog.service("telegram")?.json["tools"] as? [[String: Any]])
         let unread = try XCTUnwrap(served.first { $0["name"] as? String == "unread_chats" })

@@ -117,7 +117,7 @@ final class IntegrationsTests: XCTestCase {
         XCTAssertEqual((json["secrets"] as? [[String: Any]])?.first?["stored"] as? Bool, true)
         XCTAssertTrue(reloaded.remove("coda"))
         XCTAssertNil(Integrations(url: url, journal: Journal(url: nil)).find("coda"))
-        XCTAssertEqual(Set(reloaded.all.map(\.id)), ["pdf", "gmail", "github", "slack", "vercel", "render", "railway", "fly", "supabase", "tunnel", "notion", "linear", "calendar", "maccalendar", "todoist", "weather", "x", "bluesky", "mastodon", "reddit", "youtube", "discord", "hackernews", "telegram-miniapp"])
+        XCTAssertEqual(Set(reloaded.all.map(\.id)), ["pdf", "gmail", "github", "slack", "vercel", "render", "railway", "fly", "supabase", "tunnel", "notion", "linear", "calendar", "maccalendar", "macreminders", "maccontacts", "macnotes", "todoist", "weather", "x", "bluesky", "mastodon", "reddit", "youtube", "discord", "hackernews", "telegram-miniapp"])
     }
 
     func testAnExistingCustomCalendarCannotDuplicateTheBuiltInConnection() throws {
@@ -171,7 +171,7 @@ final class IntegrationsTests: XCTestCase {
 final class TelegramCatalogEntriesTests: XCTestCase {
     func testEveryTelegramActionHasATitleARuleAndAKnownGroup() throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        let url = try XCTUnwrap(["../../packages/LocalAgent/Sources/LocalAgent/Resources/telegram-tools.json", "Resources/telegram-tools.json"].map { root.appendingPathComponent($0) }.first { FileManager.default.fileExists(atPath: $0.path) })
+        let url = try XCTUnwrap(["Packages/LocalAgent/Sources/LocalAgent/Resources/telegram-tools.json", "Resources/telegram-tools.json"].map { root.appendingPathComponent($0) }.first { FileManager.default.fileExists(atPath: $0.path) })
         let catalog = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
         let groups = Set(try XCTUnwrap(catalog["groups"] as? [[String: Any]]).compactMap { $0["id"] as? String })
         let tools = try XCTUnwrap(catalog["tools"] as? [[String: Any]])

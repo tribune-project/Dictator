@@ -17,6 +17,8 @@ final class BackgroundSetupTests: XCTestCase {
         XCTAssertTrue(HarnessController.mayStart(hasModelKey: true, isProvisioned: true, isRunning: false, movingStorage: false, phase: .stopped))
         XCTAssertFalse(HarnessController.mayStart(hasModelKey: true, isProvisioned: true, isRunning: false, movingStorage: true, phase: .stopped), "a boot retry or a restart landing after the move's stop would boot from the disk being copied")
         XCTAssertFalse(HarnessController.mayStart(hasModelKey: true, isProvisioned: true, isRunning: true, movingStorage: false, phase: .ready))
+        XCTAssertTrue(HarnessController.mayStart(hasModelKey: true, isProvisioned: true, isRunning: false, movingStorage: false, phase: .notProvisioned, remote: true), "remote mode starts on a Mac that never had a VM")
+        XCTAssertFalse(HarnessController.mayStart(hasModelKey: true, isProvisioned: true, isRunning: false, movingStorage: false, phase: .notProvisioned))
         XCTAssertTrue(HarnessController.restartsWhenAsked(phase: .ready, movingStorage: false))
         XCTAssertFalse(HarnessController.restartsWhenAsked(phase: .ready, movingStorage: true), "a restart asked for while the move stops the agent would start it right after the stop; the move starts it again itself")
         XCTAssertFalse(HarnessController.restartsWhenAsked(phase: .installingPlugin, movingStorage: false))
@@ -35,5 +37,18 @@ final class BackgroundSetupTests: XCTestCase {
         XCTAssertFalse(HarnessController.holdsVM(movingStorage: false, updateStep: .updating, startingForUpdate: false))
         XCTAssertFalse(HarnessController.holdsVM(movingStorage: false, updateStep: nil, startingForUpdate: false))
         XCTAssertTrue(HarnessController.holdsVM(movingStorage: true, updateStep: nil, startingForUpdate: false))
+    }
+
+    func testAStoppedAgentWithAnIntegrityBlockGetsAPlainStart() {
+        XCTAssertEqual(HarnessController.blockedAgentActions(blocked: true, running: false, updating: false), [], "a stopped VM, such as one just rebuilt, is started normally: the guardian on its disk still keeps a blocked gateway off, and Start Anyway needs the VM running")
+        XCTAssertEqual(HarnessController.blockedAgentActions(blocked: true, running: true, updating: true), [])
+        XCTAssertEqual(HarnessController.blockedAgentActions(blocked: false, running: true, updating: false), [])
+    }
+
+    func testABlockedAgentIsOfferedStartAnywayAndRebuildButNeverRepair() {
+        XCTAssertEqual(HarnessController.blockedAgentActions(blocked: true, running: true, updating: false), [.startAnyway, .rebuild], "recovery goes through a disk the host builds from a clean image, not through the guest the integrity check blocked")
+        XCTAssertTrue(HarnessController.offersRestart(blocked: false, phase: .failed, provisioned: true, hasModelKey: true))
+        XCTAssertFalse(HarnessController.offersRestart(blocked: true, phase: .failed, provisioned: true, hasModelKey: true), "a blocked VM recovers through Rebuild VM, never by repairing the guest the integrity check blocked")
+        XCTAssertFalse(HarnessController.offersRestart(blocked: false, phase: .ready, provisioned: true, hasModelKey: true))
     }
 }

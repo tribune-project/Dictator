@@ -354,11 +354,13 @@ final class TelegramBotRulesTests: XCTestCase {
     func testOwnerCommandsStaleAndNonTextMessages() {
         let now = Date()
         XCTAssertEqual(TelegramBotInbox.classify(BotUpdates.message(1, text: "/stop"), owner: owner, now: now), .ownerStop)
-        XCTAssertEqual(TelegramBotInbox.classify(BotUpdates.message(2, text: "/start"), owner: owner, now: now), .ownerHello)
+        XCTAssertEqual(TelegramBotInbox.classify(BotUpdates.message(2, text: "/start"), owner: owner, now: now), .ownerHello())
         XCTAssertEqual(TelegramBotInbox.classify(BotUpdates.message(3, text: "/goal tidy my inbox"), owner: owner, now: now), .owner(text: "/goal tidy my inbox"), "other commands go to the agent like typed text")
         XCTAssertEqual(TelegramBotInbox.classify(BotUpdates.message(4, text: nil, extra: ["photo": [[:]]]), owner: owner, now: now), .ownerNotice(.unsupported))
         XCTAssertEqual(TelegramBotInbox.classify(BotUpdates.message(5, text: "old", date: now.addingTimeInterval(-TelegramBotInbox.staleAfter - 5)), owner: owner, now: now), .ownerNotice(.stale))
         XCTAssertEqual(TelegramBotInbox.classify(BotUpdates.message(6, text: "   "), owner: owner, now: now), .ownerNotice(.unsupported))
+        XCTAssertEqual(TelegramBotInbox.classify(BotUpdates.message(8, text: nil, extra: ["forum_topic_created": ["name": "New chat", "icon_color": 7322096], "message_thread_id": 8, "is_topic_message": true]), owner: owner, now: now), .ignore("service message"), "a new conversation's topic-created notice isn't answered as an unsupported message")
+        XCTAssertEqual(TelegramBotInbox.classify(BotUpdates.message(9, text: nil, extra: ["pinned_message": ["message_id": 3]]), owner: owner, now: now), .ignore("service message"))
     }
 
     func testStrangersAreLoggedAtMostOncePerSenderInAWhile() {
@@ -2037,6 +2039,11 @@ final class TelegramBotConfirmationTests: XCTestCase {
         return true
     }
 
+    @discardableResult
+    func record(_ answer: TelegramBotConfirm.Answer) -> Bool {
+        return record(answer.approved)
+    }
+
     func edits() -> [String] {
         return transport.snapshot().filter { $0.method == "editMessageText" }.map { $0.parameters["text"] as? String ?? "" }
     }
@@ -2083,6 +2090,39 @@ final class TelegramBotConfirmationTests: XCTestCase {
         XCTAssertNotNil(handle)
         let log = (try? String(contentsOf: journalURL, encoding: .utf8)) ?? ""
         XCTAssertFalse(log.contains(String(yes.dropFirst(2))), "the token never reaches the journal")
+    }
+
+    func testDetachedWebsiteAskChecksOwnerMessageAndExpiry() throws {
+        runner.setEnabled(true)
+        XCTAssertTrue(transport.wait { $0.contains { $0.method == "getUpdates" } })
+        let website = TelegramBotAsk(kind: TelegramBotConfirm.website, title: "Connect to example.org?", text: "example.org", action: "Allow")
+        _ = try XCTUnwrap(runner.ask(website) { self.record($0) })
+        XCTAssertTrue(waitFor { self.question() != nil })
+        let call = try XCTUnwrap(question())
+        XCTAssertEqual(call.parameters["chat_id"] as? Int64, 42)
+        XCTAssertTrue((call.parameters["text"] as? String)?.contains("example.org") == true)
+        XCTAssertEqual(buttons(call).compactMap { $0["text"] as? String }, ["✅ Allow", CoreL10n.tr("telegramBot.guest.button.deny")])
+        let yes = try XCTUnwrap(buttons(call).first?["callback_data"] as? String)
+        let message = try XCTUnwrap(questionId())
+        press(yes, from: 7, message: message, update: 50)
+        press(yes, chat: 123, message: message, update: 51)
+        press(yes, message: message + 1, update: 52)
+        XCTAssertTrue(waitFor { self.callbackAnswers().count == 2 })
+        XCTAssertTrue(recorded.isEmpty)
+        press(yes, message: message, update: 53)
+        XCTAssertTrue(waitFor { self.recorded == [true] })
+        XCTAssertTrue(waitFor { self.edits().contains { $0.contains(CoreL10n.tr("telegramBotConfirm.retry.lookup")) } })
+        let expired = try XCTUnwrap(runner.ask(website, timeout: 0.2) { self.record($0) })
+        XCTAssertTrue(waitFor { self.questionId(1) != nil })
+        let second = try XCTUnwrap(questionId(1))
+        let other = try XCTUnwrap(transport.snapshot().last { $0.method == "sendMessage" && $0.parameters["reply_markup"] != nil })
+        let late = try XCTUnwrap(buttons(other).first?["callback_data"] as? String)
+        XCTAssertNotEqual(late, yes)
+        Thread.sleep(forTimeInterval: 0.3)
+        press(late, message: second, update: 54)
+        XCTAssertTrue(waitFor { self.callbackAnswers().last == TelegramBotConfirm.expiredAnswer })
+        expired.expired()
+        XCTAssertEqual(recorded, [true])
     }
 
     func testOnlyTheOwnerInTheOwnersChatCanAnswer() throws {

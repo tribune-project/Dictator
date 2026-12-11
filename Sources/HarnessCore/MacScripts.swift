@@ -23,6 +23,15 @@ public struct MacScriptParameter {
         }
     }
 
+    static func withoutControlCharacters(_ text: String) -> String {
+        let kept = text.unicodeScalars.filter { scalar in
+            scalar == "\n" || scalar == "\t" || !(scalar.value < 0x20 || (0x7f ... 0x9f).contains(scalar.value))
+        }
+        var scalars = String.UnicodeScalarView()
+        scalars.append(contentsOf: kept)
+        return String(scalars)
+    }
+
     func value(from params: [String: Any]) -> Result<String, MacScriptError> {
         let raw = params[name]
         if raw == nil || raw is NSNull || (raw as? String)?.isEmpty == true {
@@ -32,7 +41,7 @@ public struct MacScriptParameter {
         case let .text(maxLength):
             guard let text = raw as? String else { return .failure(.invalid("\(name) must be text")) }
             guard text.count <= maxLength else { return .failure(.invalid("\(name) is longer than \(maxLength) characters")) }
-            return .success(text)
+            return .success(MacScriptParameter.withoutControlCharacters(text))
         case let .integer(range):
             let number = (raw as? Int) ?? (raw as? String).flatMap { Int($0) }
             guard let number, range.contains(number) else {
@@ -61,7 +70,6 @@ public struct MacScript {
         switch name {
         case "show_notification": return CoreL10n.tr("macScript.show_notification.description")
         case "set_volume": return CoreL10n.tr("macScript.set_volume.description")
-        case "add_reminder": return CoreL10n.tr("macScript.add_reminder.description")
         case "create_note": return CoreL10n.tr("macScript.create_note.description")
         case "today_events": return CoreL10n.tr("macScript.today_events.description")
         case "open_link": return CoreL10n.tr("macScript.open_link.description")
@@ -74,11 +82,13 @@ public struct MacScript {
         for parameter in parameters {
             properties[parameter.name] = parameter.schema
         }
-        return [
+        var result: [String: Any] = [
             "name": name,
             "description": description,
             "inputSchema": ["type": "object", "properties": properties, "required": parameters.filter(\.required).map(\.name)]
         ]
+        if name == "create_note" { result["annotations"] = MacToolEffect.write.annotations }
+        return result
     }
 
     public func arguments(from params: [String: Any]) -> Result<[String], MacScriptError> {
@@ -154,24 +164,6 @@ public enum MacScripts {
             """
         ),
         MacScript(
-            name: "add_reminder",
-            title: CoreL10n.tr("macScripts.add.a.reminder"),
-            description: "Add a reminder to the user's default list in Reminders.",
-            parameters: [
-                MacScriptParameter(name: "title", description: "What to remember.", kind: .text(maxLength: 200), required: true),
-                MacScriptParameter(name: "notes", description: "Optional details.", kind: .text(maxLength: 1000), required: false)
-            ],
-            defaultRule: "confirm",
-            source: """
-            on run argv
-                tell application "Reminders"
-                    make new reminder with properties {name:(item 1 of argv), body:(item 2 of argv)}
-                end tell
-                return "added"
-            end run
-            """
-        ),
-        MacScript(
             name: "create_note",
             title: CoreL10n.tr("macScripts.create.a.note"),
             description: "Create a note in the Notes app.",
@@ -180,14 +172,7 @@ public enum MacScripts {
                 MacScriptParameter(name: "text", description: "Note text.", kind: .text(maxLength: 8000), required: true)
             ],
             defaultRule: "confirm",
-            source: """
-            on run argv
-                tell application "Notes"
-                    make new note with properties {name:(item 1 of argv), body:(item 2 of argv)}
-                end tell
-                return "created"
-            end run
-            """
+            source: nil
         ),
         MacScript(
             name: "today_events",
@@ -316,10 +301,16 @@ public struct OsascriptExecutor: MacScriptExecutor {
     public init() {
     }
 
+    static let endOfOptions = "--"
+
+    static func processArguments(source: String, arguments: [String]) -> [String] {
+        return ["-e", source, endOfOptions] + arguments
+    }
+
     public func run(source: String, arguments: [String], timeout: TimeInterval) -> Result<String, MacScriptError> {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = ["-e", source] + arguments
+        process.arguments = Self.processArguments(source: source, arguments: arguments)
         let output = Pipe()
         let errors = Pipe()
         process.standardOutput = output
@@ -357,8 +348,10 @@ public struct MacConfirmation: Equatable, Sendable {
     public let text: String
     public var subject: String?
     public var remembers: Bool
+    public let botWebsite: Bool
 
-    public init(script: String, title: String, text: String, subject: String? = nil, remembers: Bool = true) {
+    public init(script: String, title: String, text: String, subject: String? = nil, remembers: Bool = true, botWebsite: Bool = false) {
+        self.botWebsite = botWebsite
         self.script = script
         self.title = title
         self.text = text
@@ -376,13 +369,15 @@ public final class MacScriptBroker {
 
     private let permissions: () -> MacPermissions?
     private let calendar: MacCalendarTools?
+    private let createNote: ((String, String) -> ToolReply)?
     private let executor: MacScriptExecutor
     private let confirm: (MacConfirmation) -> Bool
     private let journal: Journal
 
-    public init(permissions: @escaping () -> MacPermissions?, executor: MacScriptExecutor = OsascriptExecutor(), journal: Journal, calendar: MacCalendarTools? = nil, confirm: @escaping (MacConfirmation) -> Bool) {
+    public init(permissions: @escaping () -> MacPermissions?, executor: MacScriptExecutor = OsascriptExecutor(), journal: Journal, calendar: MacCalendarTools? = nil, createNote: ((String, String) -> ToolReply)? = nil, confirm: @escaping (MacConfirmation) -> Bool) {
         self.permissions = permissions
         self.calendar = calendar
+        self.createNote = createNote
         self.executor = executor
         self.confirm = confirm
         self.journal = journal
@@ -422,6 +417,12 @@ public final class MacScriptBroker {
             arguments = values
         case let .failure(error):
             return .failure(error)
+        }
+        if name == "create_note" {
+            guard let createNote else { return .failure(.failed(MacAppPlugin.notes.connectMessage)) }
+            let reply = createNote(arguments[0], arguments[1])
+            if reply.body["ok"] as? Bool == true { return .success("created") }
+            return .failure(.failed(reply.body["error"] as? String ?? CoreL10n.tr("notes.unavailable")))
         }
         if rule == "confirm" {
             journal.log("mac", "\(name): asking the user")

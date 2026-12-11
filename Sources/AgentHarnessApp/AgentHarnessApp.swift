@@ -1,4 +1,3 @@
-import TGUIKit
 import AppKit
 import HarnessCore
 import SwiftUI
@@ -19,8 +18,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @MainActor
     static func installPresentation() {
-        installLegacyPresentationAdapters()
-        SettingsMenuPresenter.install()
+        SettingsTheme.apply()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -142,6 +140,13 @@ struct AgentHarnessApp: App {
         }
         if CommandLine.arguments.dropFirst().first == MediaWorker.serveArgument {
             MediaWorker.serve()
+        }
+        if CommandLine.arguments.count == 4, CommandLine.arguments[1] == AppUpdates.exchangeArgument {
+            exit(AppUpdates.exchange(current: URL(fileURLWithPath: CommandLine.arguments[2]), staged: URL(fileURLWithPath: CommandLine.arguments[3])) ? 0 : 1)
+        }
+        if CGSessionCopyCurrentDictionary() == nil {
+            FileHandle.standardError.write(Data("Dictator can't open its windows here: this process has no access to the Mac's window session, for example inside an agent's sandbox. Open the app with `open -a Dictator`; agents use Dictator.app/Contents/Helpers/dictator.\n".utf8))
+            exit(1)
         }
         MediaWorker.shared.executable = Bundle.main.executableURL
     }

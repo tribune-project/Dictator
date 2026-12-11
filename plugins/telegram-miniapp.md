@@ -38,6 +38,11 @@ Dictator removes Serverless's webhook without asking and checks it polls again. 
 seconds after a deploy may be lost. Tell the user the line deploy prints: "This publishes your Mini App to
 app<id>.tgcloud.ai".
 
+If the user doesn't see Serverless under their bot in @BotFather (neither in the bot's menu nor in Bot Settings), Telegram
+hasn't opened Serverless for that bot yet; it isn't a setting the user missed. Say so once, mention that @BotFather may
+offer a button to request access, and stop: Mini Apps can't be deployed until the section appears. Don't send the user
+back to look for it again, and never try the bot's API token in place of the Serverless token.
+
 The app is served at https://app<id>.tgcloud.ai/, which anyone can open, so web/ holds only a blank loader. The page
 reaches the browser only from the app endpoint after the owner check; anyone else gets a blank page. After the first
 deploy, call mcp__harness__set_bot_menu_app with that URL: the user approves once, and the menu button opens the app in
@@ -417,6 +422,13 @@ const tokenShapes = [
   [/-----BEGIN [A-Z ]*PRIVATE KEY-----/, 'a private key']
 ];
 
+const literalInterpolation = /\$\{\s*(['"`])([^'"`\\]*)\1\s*\}/g;
+const literalJoin = /['"`]\s*\+\s*['"`]/g;
+
+function foldLiterals(text) {
+  return text.replace(literalInterpolation, '$2').replace(literalJoin, '');
+}
+
 function die(text, code = 1) {
   process.stderr.write('tgapp: ' + text + '\n');
   process.exit(code);
@@ -485,7 +497,7 @@ async function owner() {
 
 function serverlessApp(info) {
   if (info.serverless_token !== true || !/^app\d{1,20}$/.test(String(info.serverless_app || ''))) {
-    die('Dictator doesn\'t hold the Serverless token yet. Ask the user to turn Serverless on in @BotFather (their bot → Serverless), then call request_secret TGCLOUD_TOKEN: the token is under Serverless → CLI Access → Access token. It stays in Dictator on the Mac; the VM never sees it.');
+    die('Dictator doesn\'t hold the Serverless token yet. Ask the user to turn Serverless on in @BotFather (their bot → Serverless), then call request_secret TGCLOUD_TOKEN: the token is under Serverless → CLI Access → Access token. It stays in Dictator on the Mac; the VM never sees it. If the user has no Serverless section in @BotFather, Telegram hasn\'t opened it for that bot yet: tell them once and stop.');
   }
   return info.serverless_app;
 }
@@ -606,11 +618,12 @@ function checkProject(dir, secrets) {
   const scan = (file, relative) => {
     if (fs.statSync(file).size > fileLimit) die(relative + ' is larger than 2 MB; keep the Mini App\'s files small so they can be checked');
     const text = fs.readFileSync(file).toString('latin1');
+    const scanned = [text, foldLiterals(text)];
     for (const [name, value] of needles) {
-      if (text.includes(value)) die(relative + ' contains the secret ' + name + '. The page and the endpoints are published: never put secrets in them.');
+      if (scanned.some((candidate) => candidate.includes(value))) die(relative + ' contains the secret ' + name + '. The page and the endpoints are published: never put secrets in them.');
     }
     for (const [shape, what] of tokenShapes) {
-      if (shape.test(text)) die(relative + ' contains what looks like ' + what + '. The page and the endpoints are published: never put secrets in them.');
+      if (scanned.some((candidate) => shape.test(candidate))) die(relative + ' contains what looks like ' + what + '. The page and the endpoints are published: never put secrets in them.');
     }
   };
   for (const file of configFiles(dir).concat([path.join(dir, specFile)])) {

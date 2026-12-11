@@ -270,7 +270,7 @@ ThreadingHTTPServer(("127.0.0.1", 8643), Handler).serve_forever()
     public static let desktopHeight = 900
 
     static let desktopApt = [
-        "linux-image-arm64", "xserver-xorg-core", "xserver-xorg-input-libinput", "x11-xserver-utils", "xinit", "lightdm", "lightdm-gtk-greeter",
+        "linux-image-\(GuestArchitecture.debian)", "xserver-xorg-core", "xserver-xorg-input-libinput", "x11-xserver-utils", "xinit", "lightdm", "lightdm-gtk-greeter",
         "xfce4", "xfce4-terminal", "xfce4-taskmanager", "thunar", "mousepad", "ristretto", "dbus-x11", "at-spi2-core", "adwaita-icon-theme",
         "fonts-dejavu", "fonts-noto-core", "fonts-noto-color-emoji", "chromium", "xdotool", "wmctrl", "scrot", "xclip"
     ]
@@ -291,13 +291,14 @@ ThreadingHTTPServer(("127.0.0.1", 8643), Handler).serve_forever()
         apt-get install -y --no-install-recommends \(desktopApt.joined(separator: " ")) >>"$LOG" 2>&1 || fail "desktop packages"
         mkdir -p /etc/lightdm/lightdm.conf.d /var/lib/harness /etc/systemd/system/hermes-gateway.service.d /etc/xdg/autostart
         printf '[Seat:*]\\nautologin-user=hermes\\nautologin-user-timeout=0\\nautologin-session=xfce\\nuser-session=xfce\\n' > /etc/lightdm/lightdm.conf.d/50-harness.conf
-        printf '[Service]\\nEnvironment=DISPLAY=:0\\nEnvironment=XAUTHORITY=/home/hermes/.Xauthority\\n' > /etc/systemd/system/hermes-gateway.service.d/50-harness-desktop.conf
+        printf '[Service]\\nEnvironment=DISPLAY=:0\\nEnvironment=XAUTHORITY=/home/hermes/.Xauthority\\n' > \(GuestAgentAccess.desktopDropIn)
+        \(GuestAgentAccess.mirrorDesktop) || fail "desktop packages"
         printf '[Desktop Entry]\\nType=Application\\nName=Keep the screen on\\nExec=sh -c "xset s off -dpms s noblank"\\n' > /etc/xdg/autostart/harness-screen-on.desktop
         rm -f /etc/xdg/autostart/xfce4-power-manager.desktop /etc/xdg/autostart/light-locker.desktop /etc/xdg/autostart/xscreensaver.desktop
         systemctl set-default graphical.target >>"$LOG" 2>&1 || fail "graphical target"
         systemctl enable lightdm.service >>"$LOG" 2>&1 || true
         report "plugin desktop: switching to a kernel with screen and input drivers"
-        generic=$(ls /boot/vmlinuz-*-arm64 2>/dev/null | grep -v cloud | sed 's|/boot/vmlinuz-||' | sort -V | tail -n 1)
+        generic=$(ls /boot/vmlinuz-*-\(GuestArchitecture.debian) 2>/dev/null | grep -v cloud | sed 's|/boot/vmlinuz-||' | sort -V | tail -n 1)
         [ -n "$generic" ] || fail "no desktop kernel"
         update-grub >>"$LOG" 2>&1 || fail "update-grub"
         menu=$(grep -o "gnulinux-advanced-[0-9a-fA-F-]*" /boot/grub/grub.cfg | head -n 1)
@@ -315,11 +316,12 @@ ThreadingHTTPServer(("127.0.0.1", 8643), Handler).serve_forever()
         fi
         touch \(desktopMarker)
         report "plugin desktop: ready with kernel $generic"
-        """
+        """,
+        previousSignatures: ["9680dd12f3ffc5e2"]
     )
 
     public static func bootScript(internet: Bool, whisper: Bool, desktop: Bool = false) -> String? {
-        var script = (internet ? internetScript + EgressGuest.bootScript : "#!/bin/bash\n") + GuestGuardian.bootScript(internet: internet) + diskScript + GuestMemory.zramScript + GuestHealth.bootScript + gatewayTimeoutScript + memoryTuningScript
+        var script = (internet ? internetScript + EgressGuest.bootScript : "#!/bin/bash\n") + EgressGuest.serviceBootScript + GuestAgentAccess.bootScript + GuestGuardian.bootScript(internet: internet) + diskScript + GuestMemory.zramScript + GuestHealth.bootScript + runtimeDirectoryScript + gatewayTimeoutScript + memoryTuningScript
         if desktop {
             script += desktopBootScript
         }
@@ -344,16 +346,23 @@ ThreadingHTTPServer(("127.0.0.1", 8643), Handler).serve_forever()
         return script
     }
 
+    public static let agentRuntimeDirectory = "/run/harness-hermes"
+
+    public static let runtimeDirectoryScript = """
+    if uid=$(id -u hermes 2>/dev/null); then
+    [ -d /run/user ] || install -d -m 755 -o root -g root /run/user
+    [ -d "/run/user/$uid" ] || install -d -m 700 -o hermes -g hermes "/run/user/$uid"
+    install -d -m 700 -o hermes -g hermes \(agentRuntimeDirectory)
+    mkdir -p /etc/systemd/system/hermes-gateway.service.d
+    printf '[Service]\\nEnvironment=XDG_RUNTIME_DIR=\(agentRuntimeDirectory)\\n' > /etc/systemd/system/hermes-gateway.service.d/runtime-dir.conf
+    fi
+
+    """
+
     public static let gatewayTimeoutScript = """
     mkdir -p /etc/systemd/system/hermes-gateway.service.d
     printf '[Service]\\nTimeoutStartSec=300\\n' > /etc/systemd/system/hermes-gateway.service.d/timeout.conf
-    listener=/etc/systemd/system/harness-agent-listener.service
-    if grep -Fq ' TCP:127.0.0.1:\(GuestScripts.agentPort)' "$listener"; then
-      sed -i '/^ExecStart=/s/ TCP:127[.]0[.]0[.]1:/ TCP4:127.0.0.1:/' "$listener" &&
-        systemctl daemon-reload && systemctl restart --no-block harness-agent-listener.service
-    else
-      systemctl daemon-reload
-    fi
+    systemctl daemon-reload
 
     """
 
@@ -460,35 +469,92 @@ ThreadingHTTPServer(("127.0.0.1", 8643), Handler).serve_forever()
         """
     }
 
+    static let maintenanceLogPort = "harness-plugin-log"
+
+    static let maintenanceNetwork = """
+    for service in harness-egress harness-resolver; do
+      if [ -f "/etc/systemd/system/$service.service" ]; then
+        systemctl start --no-block "$service.service" >>"$LOG" 2>&1 || true
+      fi
+    done
+    wait_online() {
+      local deadline=$((SECONDS + $1))
+      local remaining=$1
+      while [ "$remaining" -gt 0 ]; do
+        timeout "$remaining" getent ahostsv4 deb.debian.org >/dev/null 2>&1 && return 0
+        sleep 0.5
+        remaining=$((deadline - SECONDS))
+      done
+      return 1
+    }
+    if ! wait_online 3; then
+      mkdir -p /run/systemd/network
+      printf '[Match]\\nName=en*\\n\\n[Network]\\nDHCP=yes\\n' > /run/systemd/network/00-harness-maintenance.network
+      systemctl restart systemd-networkd >>"$LOG" 2>&1 || true
+      if [ "$(systemctl is-enabled systemd-resolved.service 2>/dev/null)" = masked ]; then
+    \(GuestGuardian.installResolver)
+        systemctl daemon-reload
+        systemctl restart --no-block harness-resolver.service >>"$LOG" 2>&1 || true
+      fi
+      wait_online 60 || fail "no network"
+    fi
+    """
+
+    private static func maintenanceScript(plugins: [HarnessPlugin], subject: String, log: String, install: String) -> String {
+        let ids = plugins.map(\.id).joined(separator: " ")
+        let logs = plugins.map { "/var/log/harness-plugin-\($0.id).log" }
+        let files = ([log] + logs.filter { $0 != log }).map(GuestScripts.shellQuote).joined(separator: " ")
+        return """
+        #!/bin/bash
+        set -uo pipefail
+        LOG=\(log)
+        report() { echo "$*"; echo "$*" | /usr/local/bin/harness-log; }
+        fail() {
+          if [ "$1" = "no network" ]; then
+            (
+              set -x
+              ip addr
+              ip route
+              cat /etc/resolv.conf
+              grep '^hosts:' /etc/nsswitch.conf
+              systemctl --no-pager --lines=3 status systemd-networkd systemd-resolved harness-resolver harness-egress
+              ss -lnut '( sport = :\(EgressGuest.relayPort) or sport = :\(EgressGuest.dnsPort) )'
+            ) 2>&1 | tee -a "$LOG" | /usr/local/bin/harness-log
+          else
+            tail -n 30 "$LOG" | /usr/local/bin/harness-log
+          fi
+          report "\(GuestScripts.provisionFailed) \(ids): $1"
+          exit 1
+        }
+        provision() {
+        report "\(subject): waiting for the network"
+        \(maintenanceNetwork)
+        apt-get update >>"$LOG" 2>&1 || fail "apt-get update"
+        \(fastDpkg)
+        \(install)
+        apt-get clean
+        report "\(GuestScripts.provisionSucceeded) \(ids)"
+        }
+        touch \(files)
+        provision &
+        installer=$!
+        if [ -c /dev/virtio-ports/\(maintenanceLogPort) ]; then
+          tail -v -n +1 -f --pid="$installer" \(files) > /dev/virtio-ports/\(maintenanceLogPort)
+        fi
+        wait "$installer"
+        result=$?
+        sync
+        poweroff
+        exit "$result"
+
+        """
+    }
+
     public static func maintenanceScript(together plugins: [HarnessPlugin]) -> String {
         let ordered = setupOrder(plugins)
         let ids = ordered.map(\.id).joined(separator: " ")
         let jobs = parallelJobs(ordered, stagger: true)
-        return """
-        #!/bin/bash
-        set -uo pipefail
-        LOG=/var/log/harness-plugins.log
-        report() { echo "$*"; echo "$*" | /usr/local/bin/harness-log; }
-        fail() { tail -n 30 "$LOG" | /usr/local/bin/harness-log; report "\(GuestScripts.provisionFailed) \(ids): $1"; sync; poweroff; exit 1; }
-        report "plugins: waiting for the network"
-        online=0
-        for attempt in $(seq 1 3); do
-          if getent hosts deb.debian.org >/dev/null 2>&1; then online=1; break; fi
-          sleep 1
-        done
-        if [ "$online" != 1 ]; then
-          mkdir -p /etc/systemd/network
-          printf '[Match]\\nName=en*\\n\\n[Network]\\nDHCP=yes\\n' > /etc/systemd/network/99-harness-maintenance.network
-          systemctl restart systemd-networkd >>"$LOG" 2>&1 || true
-          for attempt in $(seq 1 120); do
-            if getent hosts deb.debian.org >/dev/null 2>&1; then online=1; break; fi
-            sleep 0.5
-          done
-          rm -f /etc/systemd/network/99-harness-maintenance.network
-        fi
-        [ "$online" = 1 ] || fail "no network"
-        apt-get update >>"$LOG" 2>&1 || fail "apt-get update"
-        \(fastDpkg)
+        return maintenanceScript(plugins: ordered, subject: "plugins", log: "/var/log/harness-plugins.log", install: """
         \(aptFirst(ordered))
         apt-get() { flock /run/harness-apt.lock apt-get "$@"; }
         pids=()
@@ -502,18 +568,11 @@ ThreadingHTTPServer(("127.0.0.1", 8643), Handler).serve_forever()
         \(restoreDpkg)
         if [ -n "$failed" ]; then
           report "\(GuestScripts.provisionFailed)$failed"
-          sync
-          poweroff
           exit 1
         fi
         mkdir -p \(addonMarkers)
         for id in "${ids[@]}"; do touch \(addonMarkers)/$id; done
-        apt-get clean
-        report "\(GuestScripts.provisionSucceeded) \(ids)"
-        sync
-        poweroff
-
-        """
+        """)
     }
 
     public static let defaultMarkers = "/var/lib/harness/defaults"
@@ -622,40 +681,11 @@ ThreadingHTTPServer(("127.0.0.1", 8643), Handler).serve_forever()
     static let backgroundAgentWait: TimeInterval = 300
 
     public static func maintenanceScript(for plugin: HarnessPlugin) -> String {
-        return """
-        #!/bin/bash
-        set -uo pipefail
-        LOG=/var/log/harness-plugin-\(plugin.id).log
-        report() { echo "$*"; echo "$*" | /usr/local/bin/harness-log; }
-        fail() { tail -n 30 "$LOG" | /usr/local/bin/harness-log; report "\(GuestScripts.provisionFailed) \(plugin.id): $1"; sync; poweroff; exit 1; }
-        report "plugin \(plugin.id): waiting for the network"
-        online=0
-        for attempt in $(seq 1 3); do
-          if getent hosts deb.debian.org >/dev/null 2>&1; then online=1; break; fi
-          sleep 1
-        done
-        if [ "$online" != 1 ]; then
-          mkdir -p /etc/systemd/network
-          printf '[Match]\\nName=en*\\n\\n[Network]\\nDHCP=yes\\n' > /etc/systemd/network/99-harness-maintenance.network
-          systemctl restart systemd-networkd >>"$LOG" 2>&1 || true
-          for attempt in $(seq 1 120); do
-            if getent hosts deb.debian.org >/dev/null 2>&1; then online=1; break; fi
-            sleep 0.5
-          done
-          rm -f /etc/systemd/network/99-harness-maintenance.network
-        fi
-        [ "$online" = 1 ] || fail "no network"
-        apt-get update >>"$LOG" 2>&1 || fail "apt-get update"
-        \(fastDpkg)
+        maintenanceScript(plugins: [plugin], subject: "plugin \(plugin.id)", log: "/var/log/harness-plugin-\(plugin.id).log", install: """
         \(plugin.installScript)
         \(restoreDpkg)
         mkdir -p \(addonMarkers) && touch \(addonMarkers)/\(plugin.id)
-        apt-get clean
-        report "\(GuestScripts.provisionSucceeded) \(plugin.id)"
-        sync
-        poweroff
-
-        """
+        """)
     }
 }
 
@@ -803,5 +833,46 @@ public struct ToolboxExtras: Codable, Equatable {
     public static func valid(_ name: String, pip: Bool) -> Bool {
         let regex = pip ? pipName : aptName
         return regex.firstMatch(in: name, range: NSRange(name.startIndex..., in: name)) != nil
+    }
+
+    public static let requestKeys: Set<String> = ["apt", "pip"]
+    public static let maxRequested = 40
+    public static let maxRequestDescription = 1200
+
+    public static func requested(_ arguments: [String: Any]) -> Result<ToolboxExtras, HarnessFailure> {
+        if let unknown = arguments.keys.filter({ !requestKeys.contains($0) && !ToolRouter.hostOnlyParameters.contains($0) }).sorted().first {
+            return .failure(HarnessFailure("install_packages takes only apt and pip; \(unknown) is not an argument"))
+        }
+        var lists: [[String]] = []
+        for key in ["apt", "pip"] {
+            guard let value = arguments[key], !(value is NSNull) else {
+                lists.append([])
+                continue
+            }
+            guard let items = value as? [Any], items.allSatisfy({ $0 is String }) else {
+                return .failure(HarnessFailure("\(key) is a list of package names"))
+            }
+            lists.append(items.compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+        }
+        let extras = ToolboxExtras(apt: lists[0], pip: lists[1])
+        guard !extras.apt.isEmpty || !extras.pip.isEmpty, extras.apt.count + extras.pip.count <= maxRequested else {
+            return .failure(HarnessFailure("pass 1 to \(maxRequested) package names in apt and/or pip"))
+        }
+        if let bad = extras.apt.first(where: { !valid($0, pip: false) || $0.contains(where: \.isNewline) }) ?? extras.pip.first(where: { !valid($0, pip: true) || $0.contains(where: \.isNewline) }) {
+            return .failure(HarnessFailure("\(bad) is not a package name"))
+        }
+        guard extras.requestDescription.count <= maxRequestDescription else {
+            return .failure(HarnessFailure("the package list is too long to show the user in full; install fewer packages at a time"))
+        }
+        return .success(extras)
+    }
+
+    public var requestDescription: String {
+        return [("apt", apt), ("pip", pip)].filter { !$0.1.isEmpty }.map { "\($0.0): \($0.1.joined(separator: ", "))" }.joined(separator: "; ")
+    }
+
+    public var requestFingerprint: String {
+        let canonical = "apt:" + apt.sorted().joined(separator: ",") + ";pip:" + pip.sorted().joined(separator: ",")
+        return InjectionGuard.fingerprint(Data(canonical.utf8))
     }
 }

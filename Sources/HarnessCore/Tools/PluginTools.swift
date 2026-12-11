@@ -6,11 +6,11 @@ extension ToolCatalog {
 
     public static let widgets = ToolService(id: "widgets", instructions: "Native message widgets in this chat.", unavailable: "widgets are not available in this mode", timeout: 60, tools: [
         tool("send_widget", "Send or resend a saved Loom widget, including a playable game, or a tested add-on project with a message entry by its id; resending a project updates its message. Checks and renders both themes before delivery.",
-             ["name": widgetName, "state": ["type": "object", "description": "Initial slot values, up to 16 KB."], "width": ["type": "integer", "minimum": 0, "maximum": 600, "description": "0 fits the bubble."], "height": ["type": "integer", "minimum": 0, "description": "0 fits content."], "caption": ["type": "string"]], required: ["name"]),
+             ["name": widgetName, "state": ["type": "object", "additionalProperties": true, "description": "Initial slot values by slot name, e.g. {\"price\": 48000, \"status\": \"live\"}; up to 16 KB."], "width": ["type": "integer", "minimum": 0, "maximum": 600, "description": "0 fits the bubble."], "height": ["type": "integer", "minimum": 0, "description": "0 fits content."], "caption": ["type": "string"]], required: ["name"]),
         tool("check_widget", "Compile a saved widget for diagnostics without sending.",
              ["name": widgetName], required: ["name"]),
         tool("preview_widget", "Inspect a saved widget's PNG, tree, state and events. Optional for simple widgets.",
-             ["name": widgetName, "state": ["type": "object"], "width": ["type": "integer", "minimum": 200, "maximum": 600], "dark": ["type": "boolean"], "actions": ["type": "array", "items": ["type": "object"], "description": #"Steps such as {"tap":"id"} or {"set":{"slot":2}}."#]], required: ["name"]),
+             ["name": widgetName, "state": ["type": "object", "additionalProperties": true, "description": "Slot values by slot name."], "width": ["type": "integer", "minimum": 200, "maximum": 600], "dark": ["type": "boolean"], "actions": ["type": "array", "items": ["type": "object"], "description": #"Steps such as {"tap":"id"} or {"set":{"slot":2}}."#]], required: ["name"]),
         tool("widget_docs", "Look up Loom widget documentation or get bundled example source. Start here for widgets and games.",
              ["query": ["type": "string", "description": "In English. E.g. example beacon (3D game), example platformer (2D game), example calculator, examples, guide, withAnimation, a topic such as animation (long topics come in parts: \"animation 2\"), a section id from a search, or search <words> for the best sections of every widget doc, translated from the user's request."]], required: ["query"]),
         tool("show_table", "Show a list or table of data you already have (chats, messages, members, search results, stats, a comparison) as a native widget in this chat, in one call: no HTML, no files, no WIDGETS.md. Up to 300 rows and 6 columns; long lists fold behind a Show all button. After it, reply with exactly NO_REPLY unless something needs the user's attention.",
@@ -33,11 +33,11 @@ extension ToolCatalog {
         tool("remove_plugin", "Forget a plugin: built-ins are marked not installed, custom ones are deleted.", ["id": ["type": "string"]], required: ["id"])
     ])
 
-    public static let macMCP = ToolService(id: "macmcp", instructions: "MCP servers running on the user's Mac (apps like Blender, a shared folder, a browser), connected by the user in Dictator or by you with their approval, and gated by their rules. Files they create stay on the Mac: bring them into your VM with get_mac_file, then send them to the user with mcp__widgets__send_file. For 3D work (Blender) export .usdz (or .obj/.stl) next to any render so the user gets a model they can rotate in the chat.", unavailable: "Mac MCP servers are not available", timeout: 330, tools: [
-        tool("list_mac_tools", "MCP servers the user connected on their Mac in Dictator (for example Blender, a shared folder, a browser), each with its tools, their input schemas and the user's rule: allow runs, confirm asks the user first. Call it before call_mac_tool; servers can be added at any time.", [:]),
-        tool("call_mac_tool", "Call a tool of an MCP server running on the user's Mac. It runs outside your VM, on the real Mac, under the user's rules.",
-             ["server": ["type": "string", "description": "Server id from list_mac_tools."], "tool": ["type": "string", "description": "Tool name from list_mac_tools."], "arguments": ["type": "object", "description": "Arguments matching the tool's inputSchema."]], required: ["server", "tool"]),
-        tool("get_mac_file", "Copy a file from the user's Mac into your VM (~/mac-files), for example a render, export or screenshot a Mac tool just made, so you can send it to the user with mcp__widgets__send_file, read or edit it. Files a Mac tool created or mentioned come right away; any other file needs the user's approval on the Mac. Up to 40 MB; ~/Library and key folders are never available.",
+    public static let macMCP = ToolService(id: "macmcp", instructions: "MCP servers the user connected in Dictator: apps on their Mac (Blender, a shared folder, a browser) and online apps added by address (remote MCP servers such as Notion or Linear), connected by the user or by you with their approval, and gated by their rules. Their tools are reached only through list_mac_tools and call_mac_tool. Files they create stay on the Mac: bring them into your VM with get_mac_file, then send them to the user with mcp__widgets__send_file. For 3D work (Blender) export .usdz (or .obj/.stl) next to any render so the user gets a model they can rotate in the chat.", unavailable: "Mac MCP servers are not available", timeout: 330, tools: [
+        tool("list_mac_tools", "MCP servers and online apps the user connected in Dictator (for example Blender, a shared folder, a browser on the Mac, or a remote MCP server added by its address), each with its tools, their input schemas and the user's rule: allow runs, confirm asks the user first. Call it before call_mac_tool; servers can be added at any time.", [:]),
+        tool("call_mac_tool", "Call a tool of an MCP server or online app the user connected in Dictator. It runs outside your VM, through the Mac, under the user's rules.",
+             ["server": ["type": "string", "description": "Server id from list_mac_tools."], "tool": ["type": "string", "description": "Tool name from list_mac_tools."], "arguments": ["type": "object", "additionalProperties": true, "description": "Arguments matching the tool's inputSchema."]], required: ["server", "tool"]),
+        tool("get_mac_file", "Copy a file from the user's Mac into your VM (~/mac-files), for example a render, export or screenshot a Mac tool just made, so you can send it to the user with mcp__widgets__send_file, read or edit it. Every file needs the user's approval on the Mac, even one a Mac tool just made or named. Up to 40 MB; ~/Library and key folders are never available.",
              ["path": ["type": "string", "description": "Full path on the Mac, e.g. /Users/name/blender-output/cat.png."]], required: ["path"]),
         tool("render_on_mac", "Render a Blender scene on the user's Mac with its GPU (Metal) instead of in your VM, which has no GPU and renders slowly on the CPU. Give a .blend saved in your VM, or a .py script that builds the scene with bpy (a script asks the user on the Mac before it runs; a .blend runs with its scripts disabled). Waits up to 4.5 minutes and returns the image in ~/mac-files; longer renders return a job to wait for with mac_render_status. Prefer it over rendering in the VM for anything beyond a quick preview. Send the image with mcp__widgets__send_file.",
              ["path": ["type": "string", "description": "The .blend or .py file in your VM, e.g. ~/work/fly.blend."], "engine": ["type": "string", "enum": ["cycles", "eevee", "workbench"], "description": "Defaults to cycles on the GPU."], "samples": ["type": "integer", "description": "Render samples; the scene's own setting if omitted."], "width": ["type": "integer", "description": "Pixels; the scene's own size if omitted."], "height": ["type": "integer"], "frame": ["type": "integer", "description": "Frame to render."], "camera": ["type": "string", "description": "Camera object name; the scene camera if omitted."], "format": ["type": "string", "enum": ["png", "jpg", "exr"], "description": "Defaults to png."]], required: ["path"]),
@@ -242,7 +242,7 @@ final class PluginToolHandler: ToolHandler {
         self.openURL = openURL
     }
 
-    static let aliases: [String: String] = ["google mail": "gmail", "email": "gmail", "mail": "gmail", "inbox": "gmail", "git hub": "github", "repo": "github", "repos": "github", "fly": "fly", "flyio": "fly", "fly io": "fly", "browser": "playwright", "chrome": "playwright", "chromium": "playwright", "web": "playwright", "files": "files", "folder": "files", "blender 3d": "blender", "3d": "blender", "pdf": "pdf", "google calendar": "googlecalendar", "gcal": "googlecalendar", "calendar": "maccalendar", "schedule": "maccalendar", "agenda": "maccalendar", "meetings": "maccalendar", "ical": "calendar", "ics": "calendar", "todo": "todoist", "todos": "todoist", "tasks": "todoist", "to do": "todoist", "forecast": "weather", "issues": "linear", "notes": "notion", "wiki": "notion", "twitter": "x", "tweets": "x", "x twitter": "x", "bsky": "bluesky", "blue sky": "bluesky", "masto": "mastodon", "fediverse": "mastodon", "subreddit": "reddit", "hn": "hackernews", "hacker news": "hackernews", "yt": "youtube", "you tube": "youtube"]
+    static let aliases: [String: String] = ["notes": "macnotes", "apple notes": "macnotes", "contacts": "maccontacts", "address book": "maccontacts", "reminders": "macreminders", "google mail": "gmail", "email": "gmail", "mail": "gmail", "inbox": "gmail", "git hub": "github", "repo": "github", "repos": "github", "fly": "fly", "flyio": "fly", "fly io": "fly", "browser": "playwright", "chrome": "playwright", "chromium": "playwright", "web": "playwright", "files": "files", "folder": "files", "blender 3d": "blender", "3d": "blender", "pdf": "pdf", "google calendar": "googlecalendar", "gcal": "googlecalendar", "calendar": "maccalendar", "schedule": "maccalendar", "agenda": "maccalendar", "meetings": "maccalendar", "ical": "calendar", "ics": "calendar", "todo": "todoist", "todos": "todoist", "tasks": "todoist", "to do": "todoist", "forecast": "weather", "issues": "linear", "wiki": "notion", "twitter": "x", "tweets": "x", "x twitter": "x", "bsky": "bluesky", "blue sky": "bluesky", "masto": "mastodon", "fediverse": "mastodon", "subreddit": "reddit", "hn": "hackernews", "hacker news": "hackernews", "yt": "youtube", "you tube": "youtube"]
 
     static let stopWords: Set<String> = ["my", "the", "a", "an", "to", "connect", "use", "with", "account", "app", "please", "hook", "up", "set", "setup", "plugin", "integration", "and"]
 
@@ -321,6 +321,7 @@ final class PluginToolHandler: ToolHandler {
                 ["id": saved.id, "kind": "app", "name": saved.name, "next": "The \(saved.name) sign-in page opened in the user's browser on the Mac. Tell them in one line to approve access there. Then call mcp__macmcp__list_mac_tools: its tools appear under server \(saved.id). No keys are needed."]
             }
         }
+        if let app = MacAppPlugin(rawValue: id) { return connectApp(app) }
         if id == "googlecalendar" || id == "maccalendar" {
             return connectCalendar(id)
         }
@@ -364,6 +365,11 @@ final class PluginToolHandler: ToolHandler {
         return .ok(result)
     }
 
+    private func connectApp(_ app: MacAppPlugin) -> ToolReply {
+        let connected = integrations.installedAt(app.rawValue) != nil
+        return .ok(["id": app.rawValue, "kind": "mac", "name": app.name, "connected": connected, "next": connected ? "Use mcp__macmcp__list_mac_tools and call_mac_tool." : app.connectMessage])
+    }
+
     private func connectCalendar(_ id: String) -> ToolReply {
         if id == "maccalendar" {
             let connected = integrations.installedAt(id) != nil
@@ -383,7 +389,7 @@ final class PluginToolHandler: ToolHandler {
         case "list_plugins":
             let plugins = integrations.all.map { plugin in
                 var entry = plugin.json(installed: integrations.installedAt(plugin.id), storedSecrets: stored)
-                if plugin.id == "maccalendar" { entry["kind"] = "mac" }
+                if plugin.id == "maccalendar" || MacAppPlugin(rawValue: plugin.id) != nil { entry["kind"] = "mac" }
                 if plugin.id == "googlecalendar" {
                     entry["kind"] = "google"
                     entry["installed"] = calendar()?.api.account.isSignedIn ?? false
@@ -396,6 +402,7 @@ final class PluginToolHandler: ToolHandler {
             }
             return .ok(result)
         case "install_plugin":
+            if let app = MacAppPlugin(rawValue: id) { return connectApp(app) }
             if id == "googlecalendar" || id == "maccalendar" { return connectCalendar(id) }
             guard let plugin = integrations.find(id) else {
                 if let server = macMCP()?.availablePresets.first(where: { $0.id == id }) {
@@ -409,6 +416,7 @@ final class PluginToolHandler: ToolHandler {
             journal.log("integrations", "installing \(plugin.id) in the VM")
             return .ok(result)
         case "plugin_installed":
+            if let app = MacAppPlugin(rawValue: id) { return .fail(app.connectMessage) }
             guard id != "maccalendar" else { return .fail("Open Dictator → Plugins → Calendar → Connect.") }
             guard id != "googlecalendar" else { return .fail("Only Google sign-in can connect Google Calendar.") }
             guard integrations.find(id) != nil else {
@@ -437,6 +445,7 @@ final class PluginToolHandler: ToolHandler {
             }
             return .fail("no plugin \(id); call list_plugins")
         case "remove_plugin":
+            if let app = MacAppPlugin(rawValue: id) { return .fail(CoreL10n.tr("macApp.disconnect", app.name)) }
             if id == "maccalendar" { return .fail("Disconnect Calendar in Dictator → Plugins.") }
             if id == "googlecalendar" { return .fail("Disconnect Google Calendar in Dictator → Plugins.") }
             let removed = integrations.remove(id)
@@ -467,9 +476,16 @@ final class MacMCPToolHandler: ToolHandler {
 
     private let calendar: () -> CalendarToolBackend?
 
-    init(servers: MacMCPServers, calendar: @escaping () -> CalendarToolBackend? = { nil }) {
+    private let apps: () -> [MacAppPlugin: MacAppTools]
+
+    init(servers: MacMCPServers, apps: @escaping () -> [MacAppPlugin: MacAppTools] = { [:] }, calendar: @escaping () -> CalendarToolBackend? = { nil }) {
         self.servers = servers
+        self.apps = apps
         self.calendar = calendar
+    }
+
+    static func hostTrust(_ arguments: ToolArguments) -> ClaudeCodeTrust {
+        return arguments.optionalString(InjectionGuard.hostRunParameter).flatMap(ClaudeCodeTrust.init(rawValue:)) ?? .filesOnly
     }
 
     private func waitReporting(_ job: MacRenderer.Job) -> MacRenderer.Job {
@@ -493,6 +509,8 @@ final class MacMCPToolHandler: ToolHandler {
         switch tool {
         case "list_mac_tools":
             var catalog = servers.catalog()
+            let native = apps()
+            catalog += MacAppPlugin.allCases.compactMap { native[$0]?.catalogEntry }
             if let entry = calendar()?.catalogEntry {
                 catalog.append(entry)
             }
@@ -508,10 +526,14 @@ final class MacMCPToolHandler: ToolHandler {
                 return .fail("expected {server, tool, arguments}")
             }
             let input = arguments["arguments"] as? [String: Any] ?? [:]
+            if let app = MacAppPlugin(rawValue: server) {
+                guard arguments["arguments"] == nil || arguments["arguments"] is [String: Any] else { return .fail(MacToolField.invalid("arguments").message) }
+                return apps()[app]?.call(name, ToolArguments(input)) ?? .fail(app.connectMessage)
+            }
             if server == GoogleCalendarTools.serverID {
                 return calendar()?.call(name, ToolArguments(input)) ?? .fail("Open Dictator → Plugins → Calendar → Connect.")
             }
-            switch servers.call(server: server, tool: name, arguments: input) {
+            switch servers.call(server: server, tool: name, arguments: input, askAllowed: MacMCPToolHandler.hostTrust(arguments).forcesAsking) {
             case let .success(text):
                 return .ok(text)
             case let .failure(error):
@@ -535,7 +557,7 @@ final class MacMCPToolHandler: ToolHandler {
         case "claude_code":
             let runner = servers.claudeCode
             ToolProgress.report(ClaudeCodeRunner.progressTools, ToolProgressUpdate(text: CoreL10n.tr("plugin.mac.starting"), title: ClaudeCodeRunner.progressTitle))
-            switch runner.start(task: arguments.string("task"), folder: arguments.string("folder"), session: arguments.optionalString("session")) {
+            switch runner.start(task: arguments.string("task"), folder: arguments.string("folder"), session: arguments.optionalString("session"), trust: MacMCPToolHandler.hostTrust(arguments)) {
             case let .success(job):
                 return .ok(runner.result(runner.wait(job.id) ?? job))
             case let .failure(error):

@@ -100,6 +100,91 @@ final class ProxyServerTests: XCTestCase {
         XCTAssertEqual((sent["max_tokens"] as? NSNumber)?.intValue, 100)
     }
 
+    func testSavedCustomEndpointRoutesCompletionsUsingItsAPIAndResolvedModel() throws {
+        let cases: [(CustomLLMEndpoint.API, String, String)] = [
+            (.auto, "gpt-6.1-sol", "/responses"),
+            (.chat, "gpt-6.1-sol", "/chat/completions"),
+            (.responses, "gateway-alias", "/responses"),
+            (.auto, "openai/gpt-5", "/chat/completions")
+        ]
+        StubProtocol.respond = { request in
+            if request.url?.path == "/responses" {
+                return (200, ["Content-Type": "text/event-stream"], ResponsesBridgeTests.toolCallStream)
+            }
+            return (200, ["Content-Type": "application/json"], Data("{}".utf8))
+        }
+        for (api, model, path) in cases {
+            var config = HarnessConfig.default
+            let endpoint = CustomLLMEndpoint(id: "custom-1", name: "Gateway", baseURL: "https://api.example.com", model: model, hasKey: true, api: api)
+            config.store(endpoint)
+            config.use(LLMProviders.custom(endpoint), model: model)
+            let proxy = ProxyServer(config: config, llmKey: "test-key", agentAPIKey: "vm-test-key", journal: Journal(url: nil), usageURL: nil)
+            let body = #"{"max_tokens":80,"messages":[{"role":"user","content":"Hello"}]}"#
+            let result = exchange("POST /llm/v1/chat/completions HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)", serve: proxy.serve)
+            XCTAssertTrue(result.head.hasPrefix("HTTP/1.1 200"), result.head)
+            XCTAssertEqual(StubProtocol.requests.last?.url?.absoluteString, endpoint.baseURL + path)
+            let sent = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(StubProtocol.bodies.last)) as? [String: Any])
+            XCTAssertEqual(sent["model"] as? String, model)
+            if path == "/responses" {
+                XCTAssertNotNil(sent["input"])
+                XCTAssertNil(sent["messages"])
+            } else {
+                XCTAssertNotNil(sent["messages"])
+                XCTAssertEqual(sent["max_completion_tokens"] as? Int, 80)
+                XCTAssertNil(sent["max_tokens"])
+            }
+        }
+    }
+
+    func testCustomEndpointsGetTheReasoningEffortUnlessTheirSwitchIsOff() throws {
+        StubProtocol.respond = { request in
+            if request.url?.path == "/responses" {
+                return (200, ["Content-Type": "text/event-stream"], ResponsesBridgeTests.toolCallStream)
+            }
+            return (200, ["Content-Type": "application/json"], Data("{}".utf8))
+        }
+        let cases: [(api: CustomLLMEndpoint.API, sends: Bool, effort: String, route: String, expected: String?)] = [
+            (.chat, true, "medium", "harness-deep", "high"),
+            (.chat, true, "medium", "MiniMax-M4", "medium"),
+            (.chat, true, "", "MiniMax-M4", nil),
+            (.chat, true, "max", "MiniMax-M4", "high"),
+            (.chat, true, "minimal", "MiniMax-M4", "low"),
+            (.chat, true, "none", "MiniMax-M4", nil),
+            (.chat, false, "medium", "harness-deep", nil),
+            (.responses, true, "low", "MiniMax-M4", "low")
+        ]
+        for item in cases {
+            var config = HarnessConfig.default
+            let endpoint = CustomLLMEndpoint(id: "custom-1", name: "Gateway", baseURL: "https://api.example.com", model: "MiniMax-M4", hasKey: true, api: item.api, sendsEffort: item.sends)
+            config.store(endpoint)
+            config.use(LLMProviders.custom(endpoint), model: endpoint.model)
+            config.effort = item.effort
+            let proxy = ProxyServer(config: config, llmKey: "test-key", agentAPIKey: "vm-test-key", journal: Journal(url: nil), usageURL: nil)
+            let body = #"{"model":"\#(item.route)","max_tokens":80,"messages":[{"role":"user","content":"Hello"}]}"#
+            let result = exchange("POST /llm/v1/chat/completions HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)", serve: proxy.serve)
+            XCTAssertTrue(result.head.hasPrefix("HTTP/1.1 200"), result.head)
+            let sent = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(StubProtocol.bodies.last)) as? [String: Any])
+            if item.api == .responses {
+                XCTAssertEqual((sent["reasoning"] as? [String: Any])?["effort"] as? String, item.expected)
+            } else {
+                XCTAssertEqual(sent["reasoning_effort"] as? String, item.expected, "\(item)")
+            }
+        }
+    }
+
+    func testACustomEndpointWithTheSwitchOffGetsNoEffortAtAll() throws {
+        var object: [String: Any] = ["model": "m", "reasoning_effort": "low", "reasoning": ["effort": "low"]]
+        LLMPolicy.applyEffort("high", provider: "custom-2", maxTokens: 1000, customEffort: false, to: &object)
+        XCTAssertNil(object["reasoning_effort"], "the agent's own effort and quick completions don't reach a gateway that rejects the field")
+        XCTAssertNil(object["reasoning"])
+        object = ["model": "m", "reasoning_effort": "low"]
+        LLMPolicy.applyEffort("", provider: "custom-2", maxTokens: 1000, customEffort: true, to: &object)
+        XCTAssertEqual(object["reasoning_effort"] as? String, "low", "with the switch on, what the agent sent stays as before")
+        object = ["model": "m"]
+        LLMPolicy.applyEffort("high", provider: "openai", maxTokens: 1000, customEffort: false, to: &object)
+        XCTAssertEqual(object["reasoning_effort"] as? String, "high", "built-in providers don't depend on the switch")
+    }
+
     func testOnlyOpenCodeGoReceivesOpaqueConversationSessions() throws {
         StubProtocol.respond = { _ in (200, [:], Data("{}".utf8)) }
         var config = HarnessConfig.default
@@ -220,6 +305,7 @@ final class FakeHermes {
     var hangs: ((HTTPRequest) -> Bool)?
     var hangTool: ((HTTPRequest) -> String)?
     var breaksOff: ((HTTPRequest) -> DispatchSemaphore?)?
+    var events: ((HTTPRequest) -> String)?
 
     var requests: [HTTPRequest] {
         lock.lock()
@@ -281,6 +367,9 @@ final class FakeHermes {
                 let cut = breaksOff?(request)
                 writer.writeHead(status: 200, headers: [("Content-Type", "text/event-stream"), ("X-Hermes-Session-Id", session)], contentLength: cut == nil ? nil : 1 << 20)
                 writer.write(Data("event: hermes.tool.progress\ndata: {\"tool\":\"terminal\"}\n\n".utf8))
+                if let events {
+                    writer.write(Data(events(request).utf8))
+                }
                 if let cut {
                     cut.wait()
                     return

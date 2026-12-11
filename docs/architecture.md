@@ -4,7 +4,7 @@ The pieces, what isolates the agent, and the VM's storage.
 
 ## Pieces
 
-To add a plugin, a tool, a chat control or a Telegram action, see [CONTRIBUTING.md](../CONTRIBUTING.md). What the agent can do in Telegram is the catalog `packages/LocalAgent/Sources/LocalAgent/Resources/telegram-tools.json`; `scripts/telegram-coverage.py` prints it as a table.
+To add a plugin, a tool, a chat control or a Telegram action, see [CONTRIBUTING.md](../CONTRIBUTING.md). What the agent can do in Telegram is the catalog `Packages/LocalAgent/Sources/LocalAgent/Resources/telegram-tools.json`; `scripts/telegram-coverage.py` prints it as a table.
 
 Dictator loads the bundled Telegram action catalog and derives its MCP schemas once per process.
 
@@ -32,7 +32,7 @@ Dictator loads the bundled Telegram action catalog and derives its MCP schemas o
     Labs (Apache-2.0). `build.sh` builds it and ships it inside the app with its license, and the built-in Mac apps
     plugin runs it to see and operate apps on the Mac. Mac app commands keep up to 256 KiB of helper stdout.
     Larger output is drained and reported with the same truncation marker used for the 60,000-character limit.
-- `packages/LocalAgent` is the Telegram transport:
+- `Packages/LocalAgent` is the Telegram transport:
   - `LocalAgentClient` talks to the socket (status, providers, pairing, credentials, messages, voice) and refuses any
     socket that isn't served by a binary signed as `org.telegram.agent-harness` by team `6N38VWS5BX`.
   - `LocalAgentActionService` runs the agent's Telegram actions.
@@ -133,7 +133,8 @@ Dictator loads the bundled Telegram action catalog and derives its MCP schemas o
     already returned `awaiting_approval` by then; Telegram runs the request and tells the agent when the user answers.
   - Every Mac confirmation except the Accessibility prompt and a combined guard card has an **Always** checkbox. Allow
     with it ticked answers yes from then on, Don't Allow answers no (`RememberedAnswers`, `remembered-answers.json`;
-    MCP tools and Claude Code keep their own allow rule). The answer is keyed by the confirmation's kind and title, or by
+    MCP tools keep both answers as the tool's Allow or Never rule in Plugins, where the user sees and changes them, and
+    an older remembered no for an MCP tool moves there at launch; Claude Code keeps its own allow rule). The answer is keyed by the confirmation's kind and title, or by
     the host or exact address for guard web and network asks, and it is applied before any card goes to Telegram, the
     bot or the Mac. In Lockdown Mode a remembered allow is set aside and Dictator asks. Settings → Mac lists the
     remembered answers with Forget. An answer disappears after Dictator saves the change. If saving fails, the
@@ -158,7 +159,7 @@ Dictator loads the bundled Telegram action catalog and derives its MCP schemas o
   - **Lessons.** A failed call becomes a lesson (`tool-learning.json`): a fix lesson when a later, similar call to the same tool got past the error, and a pitfall lesson once the same error repeats. Lessons are keyed by tool and error, and a new sighting updates the entry instead of rewriting it. Hermes's `<untrusted_tool_result>` wrapper is removed before a result is judged.
   - **What isn't learned.** Errors about the user or the app (declined, not connected, switching accounts, read-only evaluation chats, permissions) never become lessons. Transient errors (try again, timeouts) only teach that retrying the same call worked.
   - **Which lessons a request gets.** A request gets at most 4, and only for the tools it is likely to use. A tool is predicted when the request's words mostly point to it: for each word, the share of past requests containing that word that used the tool. Words every request shares (like the evaluation preamble) count for little, and new words count against a match. Calls to sending tools keep only argument names.
-  - **Credit and retirement.** After a turn that got a lesson, the lesson is credited if the tool worked and blamed if the same error came back. It is dropped once blamed twice and more often than it helped, and the same tool and error aren't learned again for 90 days or until the tool's schema changes. A shortcut whose calls keep failing is dropped the same way.
+  - **Credit and retirement.** A successful call clears earlier failure-only lessons for that tool. Lessons with a working fix can earn credit. A lesson is blamed if the same error comes back and dropped once blamed twice and more often than it helped. The same tool and error then aren't learned again for 90 days or until the tool's schema changes. A shortcut whose calls keep failing is dropped the same way.
   - **Schema changes.** When a tool's schema changes, its lessons and shortcuts are dropped.
   - **Scope.** User chats and evaluation chats learn; internal turns (background tasks, other agents) don't.
   - **Commands.** `/tools learned` shows the lessons and each tool's call count, failure rate and average time. `/tools learned off` stops sending lessons and shortcuts while learning continues; `/tools learned on` turns them back on, and `/tools learned reset` clears the saved lessons, tool profiles, and shortcuts, including shortcut candidates waiting for a turn to finish. It keeps the on/off choice.
@@ -174,8 +175,19 @@ for line endings, and decodes each complete line once before routing notificatio
 - Internet access is on by default: the VM gets a NAT network device so the agent can browse and download. Turn it off
   in Agent Harness → Model → Internet access, or with `agent-harness config set internet off`; the VM then has no
   network device at all. Changing it restarts the VM.
+- Host names are looked up on the Mac, not by the NAT network's DNS proxy, which VPNs and DNS filters often break. The
+  egress relay serves DNS inside the VM: the agent's lookups on 127.0.0.1:5353 after the guard allows the name, and the
+  system's (root and the networked system users in `/etc/resolv.conf`) on `127.0.0.153`. It asks the Mac over a
+  reserved vsock port (`/harness/resolve`, root only, refused while internet access is off), which answers with the
+  Mac's own resolver and never returns loopback or link-local addresses. Other record types, and names the Mac can't
+  resolve, still go to the NAT server. Dictator itself never changes the Mac's network settings, DNS or firewall.
 - Either way, the host's channels are vsock ports only: the proxy (8080) for model calls, logs, tools and actions, and
   the agent API (8642) that only the host can open. The real model key never enters the VM, even with internet on.
+- The agent's outgoing connections pass through a root relay in the VM that asks the host before every one. When the
+  VM's own NAT path is dead (some VPNs black-hole it while DNS still works), the relay falls back for five minutes to a
+  host-side tunnel (`/harness/egress/tunnel`, root's reserved vsock ports only): the Mac opens the connection and Dictator
+  splices bytes, but only for a host and port the host had just allowed, never with Lockdown or internet off, and never to
+  the Mac itself or a local-only address.
 - The VM holds a placeholder model key. The host adds the real OpenRouter key from the Keychain.
 - Provider key checks and other host API calls that use the same transport, including Gmail requests, use a dedicated
   ephemeral HTTP session. Callers supply credentials explicitly. The session disables automatic cookies, credential
@@ -198,6 +210,22 @@ for line endings, and decodes each complete line once before routing notificatio
 - The VM can ask for a Telegram action or a Mac script, but it can't change the policies: they live on the Mac, in
   files only your user can edit, behind the app's settings.
 - Every request is written to `~/Library/Application Support/AgentHarness/journal.log` (Settings → Activity).
+
+### Remote mode gives up most of this
+
+With `backend remote` the agent runs on another host reached over SSH, and the VM isolation above does not apply there.
+
+- The remote agent reaches only `/llm/*` on the Mac's proxy. No Dictator tools reach it: not Telegram actions, memory,
+  tasks, widgets, Mac scripts or the rest.
+- None of the Dictator guards apply on the remote host: the injection guard, the guardian, the egress relay, the
+  internet switch, Lockdown and approvals. Hermes' own terminal and web tools run with the remote user's rights.
+- Dictator still sends the chat history, the memory card and the memory context to the remote host.
+- The host must be single-user and trusted. Any local user on it can connect to the forwarded port.
+- The remote agent key and proxy token are kept in the Mac Keychain and stored on the remote host, where they are
+  readable by the remote user. `remote-credentials` prints them.
+- SSH runs in batch mode: an unknown or changed host key is refused, never accepted on the user's behalf, and the
+  tunnel never forwards the SSH agent or X11.
+- A dropped tunnel in the middle of a turn makes Dictator replay that turn, so remote side effects can run twice.
 - If a run doesn't stop cleanly, the next one starts from the clean snapshot instead of reusing a possibly damaged
   disk.
 
@@ -205,8 +233,10 @@ As a second layer, create a dedicated OpenRouter key with a spend limit.
 
 ## VM storage
 
-When recovery or a rebuild saves the working disk as a reset copy, it atomically replaces the previous copy.
-If the rename fails, Dictator stops the reset or rebuild and preserves both disks.
+When recovery or a rebuild saves the working disk as a reset copy, the copies earlier resets kept stay: up to three
+are kept (`disk-before-reset.raw`, `disk-before-reset-2.raw`, `disk-before-reset-3.raw`), each for a week. Only when
+all three are in use does the new copy atomically replace the newest one, so the oldest disks are never the ones lost.
+If the rename fails, Dictator stops the reset or rebuild and preserves every disk.
 
 During guest startup, Dictator moves a database aside for repair only when SQLite finds corruption.
 A database that is busy or temporarily unreadable stays in place.
@@ -218,8 +248,9 @@ cache, into a `Dictator VM` folder there; settings, the journal, keys and memory
 
 - Moving asks first, stops the agent, copies with clones or sparse copies (a sparse disk stays small on APFS),
   checks every file before switching and removes the old copy only after that. It refuses folders inside
-  Dictator's own data, read-only drives and drives without the room plus 1 GB, and warns on exFAT and other
-  filesystems without sparse files.
+  Dictator's own data, read-only drives, and formats such as FAT32 whose file-size limit is too small for the VM.
+  On APFS it budgets the allocated bytes. On exFAT and HFS+ it budgets the full file sizes. Moves reserve another
+  1 GB, and setup checks that both the clean snapshot and working disk will fit on a volume without sparse files.
 - On volumes that support access permissions, Dictator sets the POSIX mode of its `vm` and `cache` directories
   to 0700 before copying files. Preparing an existing store also removes group and other-user permissions
   where the folder allows it; a folder that refuses is used as it is.

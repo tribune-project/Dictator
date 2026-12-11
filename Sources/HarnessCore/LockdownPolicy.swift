@@ -3,8 +3,10 @@ import Foundation
 public enum LockdownPolicy {
     public static let disabledServices: Set<String> = ["mac", "macmcp", "gmail", "phone", "web", "secrets", "plugins", "widgets"]
     public static let harnessTools: Set<String> = ["status", "list_models", "set_model", "telegram_permissions", "mac_script_rules", "show_window", "recent_log", "list_vm_servers", "block_chat"]
-    public static let taskTools: Set<String> = ["list_background_tasks", "start_background_task", "list_automations", "pause_automation", "remove_automation", "list_hooks", "pause_hook", "remove_hook", "remove_agent_from_chat", "list_timers", "cancel_timer", "list_agents", "list_groups", "mission_get", "mission_list", "ask_agent", "ask_agents", "delegate_to_agent"]
+    public static let taskTools: Set<String> = ["list_background_tasks", "start_background_task", "stop_background_task", "list_automations", "pause_automation", "remove_automation", "list_hooks", "pause_hook", "remove_hook", "remove_agent_from_chat", "list_timers", "cancel_timer", "list_agents", "list_groups", "mission_get", "mission_list", "ask_agent", "ask_agents", "delegate_to_agent"]
     public static let buildingTelegram: Set<String> = ["addon_new", "addon_write", "addon_check", "addon_test", "addon_preview"]
+    public static let screenChanges: Set<String> = ["loom_write_screen", "loom_edit_screen", "loom_revert_screen", "loom_write_components", "loom_revert_components", "loom_undo", "loom_redo", "loom_goto"]
+    public static let shortcutChanges: Set<String> = ["save_shortcut", "pin_shortcut", "delete_shortcut", "run_shortcut"]
     public static let interactiveTelegram: Set<String> = ["widget_click", "widget_keys", "widget_script", "mini_app_click", "mini_app_button", "close_mini_app", "player_control", "call_control", "voice_chat_control", "download_control", "start_download", "app_icon", "set_app_appearance", "create_app_theme"]
 
     public static let disabledSummary: [String] = [
@@ -18,8 +20,19 @@ public enum LockdownPolicy {
         "No HTML or 3D widgets"
     ]
 
-    public static var localizedDisabledSummary: [String] {
-        [
+    public static let remoteBackendNote = "The remote Hermes agent keeps its own internet, web and terminal tools; Lockdown covers only Dictator's tools and schedulers on this Mac"
+
+    static let localOnlySummaryIndices: IndexSet = [1, 2, 3, 5]
+
+    public static func disabledSummary(remote: Bool) -> [String] {
+        guard remote else {
+            return disabledSummary
+        }
+        return disabledSummary.enumerated().filter { !localOnlySummaryIndices.contains($0.offset) }.map(\.element) + [remoteBackendNote]
+    }
+
+    public static func localizedDisabledSummary(remote: Bool) -> [String] {
+        let lines = [
             CoreL10n.tr("lockdown.disabled.automations"),
             CoreL10n.tr("lockdown.disabled.internet"),
             CoreL10n.tr("lockdown.disabled.commands"),
@@ -29,6 +42,10 @@ public enum LockdownPolicy {
             CoreL10n.tr("lockdown.disabled.telegram"),
             CoreL10n.tr("lockdown.disabled.widgets"),
         ]
+        guard remote else {
+            return lines
+        }
+        return lines.enumerated().filter { !localOnlySummaryIndices.contains($0.offset) }.map(\.element) + [CoreL10n.tr("lockdown.disabled.remote")]
     }
 
     public static func allows(service: String, tool: String, telegramRule: (String) -> String? = { TelegramCatalog.tool($0)?.rule }) -> Bool {
@@ -41,7 +58,7 @@ public enum LockdownPolicy {
         case "tasks":
             return taskTools.contains(tool)
         case "telegram":
-            return telegramRule(tool) == "allow" && !interactiveTelegram.contains(tool) && !buildingTelegram.contains(tool)
+            return telegramRule(tool) == "allow" && !interactiveTelegram.contains(tool) && !buildingTelegram.contains(tool) && !screenChanges.contains(tool) && !shortcutChanges.contains(tool)
         default:
             return true
         }

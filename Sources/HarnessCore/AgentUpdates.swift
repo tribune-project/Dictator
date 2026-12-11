@@ -375,20 +375,24 @@ public protocol AgentUpdateDriver: AnyObject {
     func startVM() -> Result<Void, HarnessFailure>
     func makeRestorePoint() -> Result<Void, HarnessFailure>
     func restoreRestorePoint() -> Result<Void, HarnessFailure>
+    func finishUpdate() -> Result<Void, HarnessFailure>
     func run(_ command: String, timeout: Int) -> Result<VMCommandResult, HarnessFailure>
     func smokeTurn() -> Result<Void, HarnessFailure>
     func pause(_ seconds: TimeInterval)
     func log(_ text: String)
-    func installReplaced()
-    var reinstallsSameVersion: Bool { get }
+    func startUpdateCommand(_ command: String) -> Result<Bool, HarnessFailure>
+    func updateNetwork(open: Bool)
 }
 
 extension AgentUpdateDriver {
     public var localizedBlocker: String? { blocker }
 
-    public func installReplaced() {}
+    public func startUpdateCommand(_ command: String) -> Result<Bool, HarnessFailure> {
+        return .success(false)
+    }
 
-    public var reinstallsSameVersion: Bool { false }
+    public func updateNetwork(open: Bool) {
+    }
 }
 
 public final class AgentUpdater {
@@ -438,7 +442,7 @@ public final class AgentUpdater {
         guard let before = probe() else {
             return aborted(CoreL10n.message("agentUpdate.reason.dictator.couldn.t.read.the.installed.version"))
         }
-        if let installed = before.version, installed >= targetVersion, !(driver.reinstallsSameVersion && installed == targetVersion) {
+        if let installed = before.version, installed >= targetVersion {
             return .upToDate(installed.description)
         }
         guard driver.hasRoom() else {
@@ -471,6 +475,9 @@ public final class AgentUpdater {
         if let failure = check(target: targetVersion, before: before) {
             return rollBack(failed: target.tag, check: failure, kept: before.label, blamesRelease: true, progress: progress)
         }
+        if case let .failure(error) = driver.finishUpdate() {
+            return rollBack(failed: target.tag, check: CoreL10n.message("agentUpdate.reason.toRecordCompletedUpdate", error.localizedText), kept: before.label, blamesRelease: false, progress: progress)
+        }
         driver.log("Hermes \(before.label) → \(targetVersion) passed every check")
         return .updated(from: before.label, to: targetVersion.description)
     }
@@ -487,15 +494,37 @@ public final class AgentUpdater {
 
     static let setupExits: Set<String> = ["10", "11"]
 
-    private func runUpdate(_ target: HermesRelease, channel: String) -> (check: CoreL10n.Message, blamesRelease: Bool)? {
-        if case let .success(ready) = driver.run(AgentUpdater.networkWait, timeout: 110), ready.code != 0 {
-            driver.log("the agent's computer couldn't look up github.com for 90 s after starting; updating anyway")
-        }
-        let script = HermesInstaller.updateScript(target, channel: channel)
+    static let prepareCommand = "mkdir -p \"$HOME/.harness\" && rm -f \(AgentUpdater.codeFile) && \(HermesInstaller.logMarkCommand) && echo ready"
+    static let unitNetworkWait = "for i in $(seq 1 45); do getent hosts github.com >/dev/null 2>&1 && break; sleep 2; done"
+
+    static func unitCommand(_ script: String) -> String {
         let encoded = Data(script.utf8).base64EncodedString()
-        let launch = "mkdir -p \"$HOME/.harness\" && rm -f \(AgentUpdater.codeFile) && \(HermesInstaller.logMarkCommand) && (setsid bash -c 'echo \(encoded) | base64 -d > /tmp/agent-update.sh; bash /tmp/agent-update.sh > \(AgentUpdater.logFile) 2>&1; echo $? > \(AgentUpdater.codeFile)' </dev/null >/dev/null 2>&1 &) && echo started"
-        guard case let .success(started) = driver.run(launch, timeout: 30), started.code == 0 else {
+        return "{ \(unitNetworkWait); bash -c \"$(echo \(encoded) | base64 -d)\" agent-update </dev/null; } > \(AgentUpdater.logFile) 2>&1; echo $? > \(AgentUpdater.codeFile)"
+    }
+
+    private func runUpdate(_ target: HermesRelease, channel: String) -> (check: CoreL10n.Message, blamesRelease: Bool)? {
+        driver.updateNetwork(open: true)
+        defer { driver.updateNetwork(open: false) }
+        let script = HermesInstaller.updateScript(target, channel: channel)
+        guard case let .success(prepared) = driver.run(AgentUpdater.prepareCommand, timeout: 30), prepared.code == 0 else {
             return (CoreL10n.message("agentUpdate.reason.to.start.the.update"), false)
+        }
+        switch driver.startUpdateCommand(AgentUpdater.unitCommand(script)) {
+        case .success(true):
+            break
+        case let .failure(error):
+            driver.log("the update command couldn't start in its own unit: \(error.message)")
+            return (CoreL10n.message("agentUpdate.reason.to.start.the.update"), false)
+        case .success(false):
+            driver.log("the agent's computer can't run the update in its own unit yet; it runs the old way and the guard asks about each of its hosts")
+            if case let .success(ready) = driver.run(AgentUpdater.networkWait, timeout: 110), ready.code != 0 {
+                driver.log("the agent's computer couldn't look up github.com for 90 s after starting; updating anyway")
+            }
+            let encoded = Data(script.utf8).base64EncodedString()
+            let launch = "mkdir -p \"$HOME/.harness\" && rm -f \(AgentUpdater.codeFile) && \(HermesInstaller.logMarkCommand) && (setsid bash -c 'echo \(encoded) | base64 -d > /tmp/agent-update.sh; bash /tmp/agent-update.sh > \(AgentUpdater.logFile) 2>&1; echo $? > \(AgentUpdater.codeFile)' </dev/null >/dev/null 2>&1 &) && echo started"
+            guard case let .success(started) = driver.run(launch, timeout: 30), started.code == 0 else {
+                return (CoreL10n.message("agentUpdate.reason.to.start.the.update"), false)
+            }
         }
         var waited: TimeInterval = 0
         while waited < AgentUpdater.updateTimeout {
@@ -514,7 +543,6 @@ public final class AgentUpdater {
                 return (CoreL10n.message("agentUpdate.reason.the.update.command.exit", code), !AgentUpdater.setupExits.contains(code))
             }
             _ = driver.run(HermesInstaller.logMarkCommand, timeout: 30)
-            driver.installReplaced()
             return nil
         }
         return (CoreL10n.message("agentUpdate.reason.the.update.command.which.didn.t.finish.in", Int(AgentUpdater.updateTimeout / 60)), false)

@@ -40,8 +40,7 @@ final class MacScriptsTests: XCTestCase {
         let notification = MacScripts.script(named: "show_notification")!
         XCTAssertEqual(notification.arguments(from: ["title": String(repeating: "a", count: 81), "text": "x"]), .failure(.invalid("title is longer than 80 characters")))
         XCTAssertEqual(notification.arguments(from: ["title": 5, "text": "x"]), .failure(.invalid("title must be text")))
-        let reminder = MacScripts.script(named: "add_reminder")!
-        XCTAssertEqual(reminder.arguments(from: ["title": "Buy milk"]), .success(["Buy milk", ""]))
+        XCTAssertNil(MacScripts.script(named: "add_reminder"))
     }
 
     func testAllowedScriptRunsWithoutAsking() {
@@ -53,14 +52,14 @@ final class MacScriptsTests: XCTestCase {
 
     func testConfirmedScriptAsksWithTheExactValues() {
         let (declining, executor, asked) = broker(MacPermissions())
-        XCTAssertEqual(declining.perform(name: "add_reminder", paramsJSON: params(["title": "Call mom", "notes": "Sunday"])), .failure(.declined))
+        let input = params(["url": "https://telegram.org/faq"])
+        XCTAssertEqual(declining.perform(name: "open_link", paramsJSON: input), .failure(.declined))
         XCTAssertTrue(executor.calls.isEmpty)
-        XCTAssertEqual(asked().first?.title, "Add a reminder")
-        XCTAssertEqual(asked().first?.text, "Add a reminder to the user's default list in Reminders.\ntitle: Call mom\nnotes: Sunday")
+        XCTAssertTrue(asked().first?.text.contains("https://telegram.org/faq") == true)
 
         let (approving, approvedExecutor, _) = broker(MacPermissions(), approve: true)
-        XCTAssertEqual(approving.perform(name: "add_reminder", paramsJSON: params(["title": "Call mom"])), .success("done"))
-        XCTAssertEqual(approvedExecutor.calls.map(\.1), [["Call mom", ""]])
+        XCTAssertEqual(approving.perform(name: "open_link", paramsJSON: input), .success("done"))
+        XCTAssertEqual(approvedExecutor.calls.map(\.1), [["https://telegram.org/faq"]])
     }
 
     func testDeniedDisabledUnknownAndBrokenPolicyNeverRun() {
@@ -115,6 +114,62 @@ final class MacScriptsTests: XCTestCase {
         XCTAssertEqual(executor.run(source: source, arguments: [tricky, "b"], timeout: 20), .success("\(tricky)|b"))
     }
 
+    private static let hostileValues = [
+        "-e",
+        "-",
+        "--",
+        "-l",
+        "-s",
+        "-i",
+        "property p : (do shell script \"touch /nonexistent/pwned\")",
+        "-e property p : (do shell script \"touch /nonexistent/pwned\")",
+        "line one\nline two",
+        "quote \" backslash \\ do shell script \"id\"",
+        "' ; touch /nonexistent/pwned ; '"
+    ]
+
+    func testOsascriptArgumentsPutValuesOnlyAfterTheEndOfOptions() throws {
+        let source = "on run argv\nreturn item 1 of argv\nend run"
+        for value in Self.hostileValues {
+            let built = OsascriptExecutor.processArguments(source: source, arguments: [value, "-e"])
+            XCTAssertEqual(built, ["-e", source, "--", value, "-e"], value)
+            XCTAssertEqual(built.firstIndex(of: "--"), 2, value)
+            XCTAssertEqual(built.filter { $0 == source }.count, 1, value)
+        }
+    }
+
+    func testNotificationValuesNeverReachTheScriptSourceOrOptions() throws {
+        let notification = try XCTUnwrap(MacScripts.script(named: "show_notification"))
+        let source = try XCTUnwrap(notification.source)
+        for value in Self.hostileValues {
+            guard case let .success(arguments) = notification.arguments(from: ["title": value, "text": value]) else {
+                return XCTFail(value)
+            }
+            let built = OsascriptExecutor.processArguments(source: source, arguments: arguments)
+            XCTAssertEqual(Array(built.prefix(3)), ["-e", source, "--"], value)
+            XCTAssertEqual(Array(built.dropFirst(3)), arguments, value)
+            XCTAssertFalse(source.contains("do shell script"), value)
+        }
+    }
+
+    func testTextParametersDropControlCharactersButKeepLineBreaks() throws {
+        let notification = try XCTUnwrap(MacScripts.script(named: "show_notification"))
+        let arguments = notification.arguments(from: ["title": "a\u{0}b\u{1b}c\u{7f}d\u{85}e", "text": "one\ntwo\tthree"])
+        XCTAssertEqual(arguments, .success(["abcde", "one\ntwo\tthree"]))
+    }
+
+    func testOsascriptReturnsHostileValuesAsPlainData() {
+        let executor = OsascriptExecutor()
+        let source = "on run argv\nreturn ((count of argv) as text) & \"|\" & (item 1 of argv) & \"|\" & (item 2 of argv)\nend run"
+        let marker = FileManager.default.temporaryDirectory.appendingPathComponent("osascript-injection-\(getpid())")
+        defer { try? FileManager.default.removeItem(at: marker) }
+        let injected = "property p : (do shell script \"touch \(marker.path)\")"
+        for (first, second) in [("-e", injected), ("--", "-"), ("-l", "-s"), ("-e " + injected, "x")] {
+            XCTAssertEqual(executor.run(source: source, arguments: [first, second], timeout: 20), .success("2|\(first)|\(second)"), first)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
+    }
+
     func testOsascriptReportsErrorsAndTimeouts() {
         let executor = OsascriptExecutor()
         guard case let .failure(.failed(message)) = executor.run(source: "error \"boom\"", arguments: [], timeout: 20) else {
@@ -127,7 +182,7 @@ final class MacScriptsTests: XCTestCase {
     func testEveryCatalogScriptCompiles() throws {
         for script in MacScripts.all {
             guard let source = script.source else {
-                XCTAssertEqual(script.name, "today_events")
+                XCTAssertTrue(["today_events", "create_note"].contains(script.name), script.name)
                 continue
             }
             let output = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("\(script.name)-\(getpid()).scpt")

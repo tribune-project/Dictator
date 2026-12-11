@@ -159,6 +159,7 @@ public enum ToolCatalog {
 public final class ToolRouter {
     private let lock = NSLock()
     private var handlers: [String: ToolHandler] = [:]
+    private var exportTurns: [String: (session: String, exports: TelegramExportTurn)] = [:]
     public var onCall: ((String, String, TimeInterval, ToolReply) -> Void)?
     public var lockdown: () -> Bool = { false }
     public var appTools: () -> Set<String>? = { nil }
@@ -194,9 +195,28 @@ public final class ToolRouter {
         }
         return (fallback, fallback == InjectionGuard.unattributed ? nil : fallback)
     }
-    public static let hostOnlyParameters: Set<String> = [InjectionGuard.taintedParameter, InjectionGuard.saidParameter, InjectionGuard.sourceParameter, "_host", RedirectGates.parameter]
+    public static let hostOnlyParameters: Set<String> = [InjectionGuard.taintedParameter, InjectionGuard.saidParameter, InjectionGuard.sourceParameter, InjectionGuard.hostRunParameter, "_host", RedirectGates.parameter]
 
     public init() {}
+
+    func beginTelegramTurn(_ key: String, session: String) {
+        lock.lock()
+        exportTurns[key] = (session, TelegramExportTurn())
+        lock.unlock()
+    }
+
+    func endTelegramTurn(_ key: String) {
+        lock.lock()
+        exportTurns.removeValue(forKey: key)
+        lock.unlock()
+    }
+
+    private func exports(for session: String) -> TelegramExportTurn? {
+        lock.lock()
+        defer { lock.unlock() }
+        let turns = exportTurns.values.filter { $0.session == session }
+        return turns.count == 1 ? turns[0].exports : nil
+    }
 
     public func register(_ service: String, _ handler: ToolHandler?) {
         lock.lock()
@@ -214,6 +234,9 @@ public final class ToolRouter {
         guard let spec = ToolCatalog.service(service) else {
             return nil
         }
+        guard !GuestGuardPlugin.retiredToolNames.contains(GuestGuardPlugin.toolName(service: service, tool: tool)) else {
+            return .fail("\(service)/\(tool) is no longer one of Dictator's tools")
+        }
         guard !lockdown() || LockdownPolicy.allows(service: service, tool: tool) else {
             return .fail(LockdownPolicy.refusal(service: service, tool: tool))
         }
@@ -222,29 +245,39 @@ public final class ToolRouter {
         }
         let started = Date()
         guard let guardian, !fromUser else {
-            let reply = handler.call(tool, body: ToolRouter.marked(ToolSchemas.fit(body, tool: tool, in: spec), [:]))
+            let trusted: [String: Any] = InjectionGuard.needsHostTrust(service: service, tool: tool) ? [InjectionGuard.hostRunParameter: ClaudeCodeTrust.owner.rawValue] : [:]
+            let reply = handler.call(tool, body: ToolRouter.marked(ToolSchemas.fit(body, tool: tool, in: spec), trusted))
             onCall?(service, tool, Date().timeIntervalSince(started), reply)
             return reply
         }
-        let caller = attribute(tool)
+        let scope = ToolCallScope.current
+        var caller = scope?.pinnedCaller(deliver: deliver) ?? attribute(tool)
         let busy = running()
         guardian.noteActive(busy)
+        if let scope, scope.legacyBridge, !caller.exact,
+           guardian.taintedAnywhere() || guardian.outsideRecently(excluding: busy) || guardian.latestWindow() != nil {
+            scope.discardCallerGuess()
+            caller = ActiveCaller(session: InjectionGuard.unattributed)
+        }
         let session = guardian.session(for: caller, running: busy, deliver: deliver)
-        if let refusal = guardian.check(session: session, chat: caller.chat, service: service, tool: tool, body: body) {
+        let botWebsite = service == "web" && caller.ownsBotRequest(running: busy)
+        if let refusal = guardian.check(session: session, chat: caller.chat, service: service, tool: tool, body: body, botWebsite: botWebsite) {
             onCall?(service, tool, Date().timeIntervalSince(started), refusal)
             return refusal
         }
         var extra: [String: Any] = [:]
-        if service == "telegram" {
+        if service == "telegram" || (service == "harness" && DesignTools.names.contains(tool)) {
             extra = guardian.telegramMarks(session: session)
         } else if service == "memory" {
             extra[InjectionGuard.sourceParameter] = guardian.source(session: session)
+        } else if InjectionGuard.needsHostTrust(service: service, tool: tool) {
+            extra[InjectionGuard.hostRunParameter] = guardian.hostRunTrust(sessions: [session] + (caller.exact ? [] : busy)).rawValue
         }
         var redirectGate: String?
         if service == "web", tool == "web_fetch" || tool == "web_download", session == InjectionGuard.unattributed || guardian.isTainted(session) {
             let chat = caller.chat
             let gate = RedirectGates.shared.register { [weak guardian] origin, url in
-                guardian?.redirect(session: session, chat: chat, tool: tool, from: origin, to: url) ?? false
+                guardian?.redirect(session: session, chat: chat, tool: tool, from: origin, to: url, botWebsite: botWebsite) ?? false
             }
             extra[RedirectGates.parameter] = gate
             redirectGate = gate
@@ -256,7 +289,15 @@ public final class ToolRouter {
         }
         let fitted = ToolSchemas.fit(body, tool: tool, in: spec)
         let scoped = guardian.scopedCall(session: session, service: service, tool: tool, body: fitted)
-        var reply = handler.call(tool, body: ToolRouter.marked(fitted, extra))
+        let marked = ToolRouter.marked(fitted, extra)
+        var reply: ToolReply
+        if service == "telegram", tool == "export_chat" || tool == "batch" {
+            let attributed = caller.session == session && !caller.ambiguous && (caller.exact || busy == [session])
+            let turn = attributed ? exports(for: session) : nil
+            reply = (turn ?? TelegramExportTurn()).call(tool, params: ToolArguments(fitted).object) { handler.call(tool, body: marked) }
+        } else {
+            reply = handler.call(tool, body: marked)
+        }
         var effect = guardian.effect(service: service, tool: tool)
         if scoped, let checked = guardian.scopedReply(session: session, service: service, tool: tool, reply: reply) {
             reply = checked
@@ -274,7 +315,15 @@ public final class ToolRouter {
         if InjectionGuard.persistingTools[service]?.contains(tool) == true, reply.body["ok"] as? Bool == true {
             guardian.persistFinished(session, kind: service + "/" + tool)
         }
-        if effect.outside, reply.body["ok"] as? Bool == true {
+        if service == "telegram", let error = reply.body["error"] as? String, error.hasPrefix("ambiguous_chat:") {
+            if scoped {
+                reply = .fail("The public read could not identify the chat.")
+            } else {
+                guardian.noteOutside(session, privateData: true, text: error, because: "\(service)/\(tool)")
+                let fence = InjectionGuard.nonce()
+                reply = .fail("<data_\(fence)>\n\(InjectionGuard.defused(error))\n</data_\(fence)>")
+            }
+        } else if effect.outside, reply.body["ok"] as? Bool == true {
             guardian.noteOutside(session, privateData: effect.privateData, text: ToolRouter.text(reply.body["result"].map(InjectionGuard.withoutData)), because: "\(service)/\(tool)")
         } else if effect.privateData, reply.body["ok"] as? Bool == true {
             guardian.notePrivate(session, because: "\(service)/\(tool)")

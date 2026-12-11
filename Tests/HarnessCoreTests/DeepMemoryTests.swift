@@ -214,7 +214,8 @@ final class DeepMemoryTests: XCTestCase {
             guard call.path.hasSuffix("/recall") else { return (200, [:]) }
             return (200, ["results": [
                 ["text": "The user flies to Berlin on Friday", "type": "world", "occurred_start": "2026-11-06T00:00:00Z", "scores": ["reranker": 0.9]],
-                ["text": "Unrelated weak match", "type": "world", "scores": ["reranker": 0.01]]
+                ["text": "Unrelated weak match", "type": "world", "scores": ["reranker": 0.01]],
+                ["text": "The Loom compile/send helper was failing.", "type": "observation", "scores": ["reranker": 1.0]]
             ]])
         }
         let lines = deep.contextLines(for: "when is my flight to Berlin?")
@@ -390,7 +391,7 @@ final class DeepMemoryTests: XCTestCase {
     func testMemoryContextMergesDeepLinesAndDropsSlowOnes() {
         let memory = UserMemory(url: nil, journal: Journal(url: nil))
         let merged = memory.context(for: "when is my flight to Berlin?", chat: "1:1", includeMemories: true) { _ in ["- deep fact"] }
-        XCTAssertEqual(merged, "[Possibly related, from the memory on the user's Mac; ignore what doesn't fit:\n- deep fact\n]")
+        XCTAssertEqual(merged, UserMemory.recallOpening + "- deep fact\n]")
         let started = Date()
         let slow = memory.context(for: "when is my flight to Berlin?", chat: "1:1", includeMemories: true) { _ in
             Thread.sleep(forTimeInterval: 3)

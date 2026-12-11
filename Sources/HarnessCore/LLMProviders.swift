@@ -10,7 +10,10 @@ public struct LLMProvider: Equatable {
     public var isLocal: Bool = false
     public var signIn: Bool = false
     public var isCustom: Bool = false
+    public var api: CustomLLMEndpoint.API = .auto
+    public var sendsEffort: Bool = true
     public var publicModelList: Bool = false
+    public var chatModelType: String? = nil
 
     public static let localKey = "local"
 
@@ -30,6 +33,20 @@ public struct LLMProvider: Equatable {
             break
         }
         return headers
+    }
+
+    public func chatModelIds(fromResponse body: Data) -> [String] {
+        guard let chatModelType else {
+            return ResponsesBridge.modelIds(fromResponse: body)
+        }
+        let object = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
+        var seen = Set<String>()
+        return (object?["data"] as? [[String: Any]] ?? []).compactMap { row in
+            guard row["type"] as? String == chatModelType, let id = row["id"] as? String, seen.insert(id).inserted else {
+                return nil
+            }
+            return id
+        }
     }
 
     public func pickModel(from available: [String]) -> String {
@@ -60,18 +77,43 @@ public struct LLMProvider: Equatable {
 }
 
 public struct CustomLLMEndpoint: Codable, Equatable {
+    public enum API: String, Codable {
+        case auto, chat, responses
+    }
+
     public var id: String
     public var name: String
     public var baseURL: String
     public var model: String
     public var hasKey: Bool
+    public var api: API
+    public var contextLength: Int?
+    public var automaticContext: Bool
+    public var sendsEffort: Bool
 
-    public init(id: String, name: String, baseURL: String, model: String, hasKey: Bool) {
+    public init(id: String, name: String, baseURL: String, model: String, hasKey: Bool, api: API = .auto, contextLength: Int? = nil, automaticContext: Bool = false, sendsEffort: Bool = true) {
         self.id = id
         self.name = name
         self.baseURL = baseURL
         self.model = model
         self.hasKey = hasKey
+        self.api = api
+        self.contextLength = contextLength
+        self.automaticContext = automaticContext || contextLength == nil
+        self.sendsEffort = sendsEffort
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        id = try values.decode(String.self, forKey: .id)
+        name = try values.decode(String.self, forKey: .name)
+        baseURL = try values.decode(String.self, forKey: .baseURL)
+        model = try values.decode(String.self, forKey: .model)
+        hasKey = try values.decode(Bool.self, forKey: .hasKey)
+        contextLength = try values.decodeIfPresent(Int.self, forKey: .contextLength)
+        automaticContext = try values.decodeIfPresent(Bool.self, forKey: .automaticContext) ?? (contextLength == nil)
+        api = try values.decodeIfPresent(API.self, forKey: .api) ?? .auto
+        sendsEffort = try values.decodeIfPresent(Bool.self, forKey: .sendsEffort) ?? true
     }
 }
 
@@ -128,6 +170,16 @@ public enum LLMProviders {
             publicModelList: true
         ),
         LLMProvider(
+            id: "aimlapi",
+            title: "AI/ML API",
+            baseURL: "https://api.aimlapi.com/v1",
+            defaultModel: "anthropic/claude-sonnet-5.5",
+            preferredModels: ["anthropic/claude-sonnet-5.5", "anthropic/claude-opus-5.5", "openai/gpt-5-5", "google/gemini-3.8-flash", "anthropic/claude-sonnet"],
+            keyPage: "https://aimlapi.com/app/keys",
+            publicModelList: true,
+            chatModelType: "openai/chat-completions"
+        ),
+        LLMProvider(
             id: "ollama",
             title: CoreL10n.tr("lLMProviders.ollama.local"),
             baseURL: "http://127.0.0.1:11434/v1",
@@ -171,6 +223,8 @@ public enum LLMProviders {
     public static func custom(_ endpoint: CustomLLMEndpoint) -> LLMProvider {
         var provider = LLMProvider(id: endpoint.id, title: endpoint.name, baseURL: endpoint.baseURL, defaultModel: endpoint.model, preferredModels: endpoint.model.isEmpty ? [] : [endpoint.model], keyPage: "")
         provider.isCustom = true
+        provider.api = endpoint.api
+        provider.sendsEffort = endpoint.sendsEffort
         return provider
     }
 
@@ -241,7 +295,7 @@ public enum LLMProviders {
 }
 
 public enum KeyValidation: Equatable {
-    case valid(model: String)
+    case valid(model: String, contextLength: Int? = nil)
     case rejected(String)
     case unreachable(String)
 }
@@ -250,9 +304,11 @@ public struct LLMKeyValidator {
     public typealias Fetch = (URLRequest) -> (status: Int, body: Data)?
 
     private let fetch: Fetch
+    private let fetchMetadata: Fetch
 
     public init(fetch: Fetch? = nil) {
         self.fetch = fetch ?? LLMKeyValidator.urlSessionFetch
+        self.fetchMetadata = fetch ?? { EndpointMetadata.fetch($0) }
     }
 
     public func models(baseURL: String, provider: LLMProvider, key: String) -> Result<[String], HarnessFailure> {
@@ -273,7 +329,7 @@ public struct LLMKeyValidator {
         guard response.status == 200 else {
             return .failure(HarnessFailure(response.status == 401 || response.status == 403 ? CoreL10n.message("modelConnection.rejected.this.key", provider.title) : CoreL10n.message("modelConnection.answered.try.again.later", provider.title, response.status)))
         }
-        return .success((ResponsesBridge.modelIds(fromResponse: response.body), ModelEffortCatalog.parse(provider: provider.id, body: response.body)))
+        return .success((provider.chatModelIds(fromResponse: response.body), ModelEffortCatalog.parse(provider: provider.id, body: response.body)))
     }
 
     public func validateLocal(provider: LLMProvider, baseURL: String) -> KeyValidation {
@@ -307,8 +363,7 @@ public struct LLMKeyValidator {
         }
         switch response.status {
         case 200:
-            let object = (try? JSONSerialization.jsonObject(with: response.body)) as? [String: Any]
-            let ids = (object?["data"] as? [[String: Any]])?.compactMap { $0["id"] as? String } ?? []
+            let ids = provider.chatModelType == nil ? ((try? JSONSerialization.jsonObject(with: response.body)) as? [String: Any]).flatMap { $0["data"] as? [[String: Any]] }?.compactMap { $0["id"] as? String } ?? [] : provider.chatModelIds(fromResponse: response.body)
             let model = provider.pickModel(from: ids)
             return provider.publicModelList ? probeKey(provider: provider, key: trimmed, model: model) : .valid(model: model)
         case 401, 403:
@@ -342,30 +397,35 @@ public struct LLMKeyValidator {
         }
     }
 
-    public func validateCustom(baseURL: String, model: String, key: String?) -> KeyValidation {
+    public func validateCustom(baseURL: String, model: String, key: String?, api: CustomLLMEndpoint.API = .auto, detectContext: Bool = true) -> KeyValidation {
         let host = URL(string: baseURL)?.host ?? baseURL
-        let provider = LLMProviders.custom(CustomLLMEndpoint(id: LLMProviders.customId, name: host, baseURL: baseURL, model: model, hasKey: key != nil))
+        let provider = LLMProviders.customTemplate
         let headers = provider.headers(key: key ?? "")
-        guard let url = URL(string: baseURL + "/models") else {
+        guard let baseURL = LLMProviders.customAddress(baseURL), let url = URL(string: baseURL + "/models") else {
             return .rejected(CoreL10n.tr("modelConnection.enter.the.endpoint.s.address.like.https.api.example"))
         }
         var listing = URLRequest(url: url, timeoutInterval: 15)
         for (name, value) in headers {
             listing.setValue(value, forHTTPHeaderField: name)
         }
-        guard let listed = fetch(listing) else {
+        guard let listed = fetchMetadata(listing) else {
             return .unreachable(CoreL10n.tr("modelConnection.couldn.t.reach.check.the.address.and.the.connection", CoreL10n.argument(host)))
+        }
+        let items = listed.status == 200 ? EndpointMetadata.models(in: listed.body) : []
+        func validated(_ model: String) -> KeyValidation {
+            guard detectContext else { return .valid(model: model) }
+            let item = items.first { $0["id"] as? String == model }
+            let context = EndpointMetadata.contextLength(for: item, request: listing, fetch: fetchMetadata)
+            return .valid(model: model, contextLength: context)
         }
         switch listed.status {
         case 200:
-            if !model.isEmpty {
-                return .valid(model: model)
-            }
-            let ids = ResponsesBridge.modelIds(fromResponse: listed.body)
+            if !model.isEmpty { return validated(model) }
+            let ids = items.isEmpty ? ResponsesBridge.modelIds(fromResponse: listed.body) : items.compactMap { $0["id"] as? String }
             guard let first = ids.first(where: { !$0.lowercased().contains("embed") }) ?? ids.first else {
                 return .rejected(CoreL10n.tr("modelConnection.lists.no.models.enter.the.model.name", CoreL10n.argument(host)))
             }
-            return .valid(model: first)
+            return validated(first)
         case 401, 403:
             return .rejected(key == nil ? CoreL10n.tr("modelConnection.needs.an.api.key", CoreL10n.argument(host)) : CoreL10n.tr("modelConnection.rejected.this.api.key", CoreL10n.argument(host)))
         default:
@@ -374,26 +434,37 @@ public struct LLMKeyValidator {
         guard !model.isEmpty else {
             return .rejected(CoreL10n.tr("modelConnection.doesn.t.list.its.models.http.enter.the.model", CoreL10n.argument(host), CoreL10n.argument(listed.status)))
         }
-        guard let completions = URL(string: baseURL + "/chat/completions") else {
+        let responses = LLMPolicy.wantsResponses(provider: provider.id, model: model, api: api)
+        guard let probeURL = URL(string: baseURL + (responses ? "/responses" : "/chat/completions")) else {
             return .rejected(CoreL10n.tr("modelConnection.enter.the.endpoint.s.address.like.https.api.example"))
         }
-        var probe = URLRequest(url: completions, timeoutInterval: 30)
+        var probe = URLRequest(url: probeURL, timeoutInterval: 30)
         probe.httpMethod = "POST"
         probe.setValue("application/json", forHTTPHeaderField: "Content-Type")
         for (name, value) in headers {
             probe.setValue(value, forHTTPHeaderField: name)
         }
         OpenCodeGo.configure(&probe)
-        probe.httpBody = try? JSONSerialization.data(withJSONObject: ["model": model, "messages": [["role": "user", "content": "Hi"]], LLMPolicy.wantsCompletionTokens(provider: provider.id, model: model) ? "max_completion_tokens" : "max_tokens": 16])
+        let body: [String: Any]
+        if responses {
+            body = ["model": model, "input": "Hi", "max_output_tokens": 16, "store": false]
+        } else {
+            let limit = LLMPolicy.wantsCompletionTokens(provider: provider.id, model: model) ? "max_completion_tokens" : "max_tokens"
+            body = ["model": model, "messages": [["role": "user", "content": "Hi"]], limit: 16]
+        }
+        probe.httpBody = try? JSONSerialization.data(withJSONObject: body)
         guard let answered = fetch(probe) else {
             return .unreachable(CoreL10n.tr("modelConnection.couldn.t.reach.check.the.address.and.the.connection", CoreL10n.argument(host)))
         }
         switch answered.status {
         case 200:
-            return .valid(model: model)
+            return validated(model)
         case 401, 403:
             return .rejected(key == nil ? CoreL10n.tr("modelConnection.needs.an.api.key", CoreL10n.argument(host)) : CoreL10n.tr("modelConnection.rejected.this.api.key", CoreL10n.argument(host)))
         case 404:
+            if responses {
+                return .rejected(CoreL10n.tr("modelConnection.noResponsesAPI", CoreL10n.argument(baseURL)))
+            }
             return .rejected(CoreL10n.tr("modelConnection.there.s.no.openai.compatible.api.at.the.address", CoreL10n.argument(baseURL)))
         default:
             let object = (try? JSONSerialization.jsonObject(with: answered.body)) as? [String: Any]

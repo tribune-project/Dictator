@@ -4,7 +4,7 @@ import XCTest
 final class TelegramFastPathTests: XCTestCase {
     func testClearTelegramReadRequestsAreRecognized() {
         XCTAssertEqual(TelegramFastPath.intent("give me last 100 messages from Work"), .lastMessages(chat: "Work", count: 100))
-        XCTAssertEqual(TelegramFastPath.intent("Last 100 messages in Work chat"), .lastMessages(chat: "Work", count: 100))
+        XCTAssertEqual(TelegramFastPath.intent("Last 100 messages in Work chat"), .lastMessages(chat: "Work chat", count: 100))
         XCTAssertEqual(TelegramFastPath.intent("show me the latest 30 messages in @durov"), .lastMessages(chat: "@durov", count: 30))
         XCTAssertEqual(TelegramFastPath.intent("last messages from \"Family\"?"), .lastMessages(chat: "Family", count: 20))
         XCTAssertEqual(TelegramFastPath.intent("Can you show me 50 last messages in Saved Messages"), .lastMessages(chat: "Saved Messages", count: 50))
@@ -21,6 +21,14 @@ final class TelegramFastPathTests: XCTestCase {
         XCTAssertEqual(TelegramFastPath.intent("send me the last 5 messages from Work"), .lastMessages(chat: "Work", count: 5))
         XCTAssertEqual(TelegramFastPath.intent("show the last message from Saved Messages"), .lastMessages(chat: "Saved Messages", count: 1), "the chat's name doesn't make it plural")
         XCTAssertEqual(TelegramFastPath.intent("search my messages for flights from Berlin"), .search(query: "flights from Berlin", chat: nil))
+    }
+
+    func testChatNamesReachTheResolverWithTheirFullTitle() {
+        for name in ["The Office", "Weekend group", "Group Therapy", "Tennis channel"] {
+            XCTAssertEqual(TelegramFastPath.intent("last 5 messages in " + name), .lastMessages(chat: name, count: 5))
+            XCTAssertEqual(TelegramFastPath.intent("search in " + name + " for maple"), .search(query: "maple", chat: name))
+            XCTAssertEqual(TelegramFastPath.intent("last 5 messages in the group «" + name + "»"), .lastMessages(chat: name, count: 5))
+        }
     }
 
     func testAnythingMoreThanAPlainReadGoesToTheAgent() {
@@ -149,7 +157,7 @@ final class TelegramFastPathTests: XCTestCase {
             return XCTFail("a chat whose title doesn't match the name goes to the agent: \(otherChat)")
         }
         let byUsername = TelegramFastPath.run(.lastMessages(chat: "@dima", count: 1), call: { _, _ in
-            .success(try! JSONSerialization.data(withJSONObject: ["chat": ["id": 7, "title": "Dmitry"], "messages": [["id": 1, "text": "hi"]]]))
+            .success(try! JSONSerialization.data(withJSONObject: ["chat": ["id": 7, "title": "Dmitry", "username": "@dima"], "messages": [["id": 1, "text": "hi"]]]))
         })
         guard case .answered = byUsername else {
             return XCTFail("a username names the chat exactly: \(byUsername)")
@@ -165,6 +173,52 @@ final class TelegramFastPathTests: XCTestCase {
             return XCTFail("a declined confirmation is the answer; the agent would only ask again: \(refused)")
         }
         XCTAssertTrue(reply.text.contains("declined"))
+    }
+
+    func testExplicitIdAndUsernameMustMatchTheReturnedIdentity() {
+        let data = Data(#"{"chat":{"id":"22","title":"Сосна","type":"group","username":"@pine"},"messages":[]}"#.utf8)
+        let contact = Data(#"{"chat":{"id":"11","title":"Anna","type":"user"},"messages":[]}"#.utf8)
+        let phone = TelegramFastPath.run(.lastMessages(chat: "+15551234", count: 1), call: { _, _ in .success(contact) })
+        guard case .answered = phone else {
+            return XCTFail("A phone number is a supported chat reference")
+        }
+        for reference in ["11", "@cocHa", "@me"] {
+            guard case .declined = TelegramFastPath.run(.lastMessages(chat: reference, count: 1), call: { _, _ in .success(data) }) else {
+                return XCTFail("Accepted a different chat for \(reference)")
+            }
+        }
+    }
+
+    func testLaterPagesStayInTheResolvedChatEvenWhenTitlesMatch() throws {
+        func page(chatId: String, messageId: Int) throws -> Data {
+            try JSONSerialization.data(withJSONObject: ["chat": ["id": chatId, "title": "Weekend in Rome", "type": "group"], "messages": [["id": messageId]]])
+        }
+        let first = try page(chatId: "11", messageId: 2)
+        let other = try page(chatId: "22", messageId: 1)
+        var references: [String] = []
+        let outcome = TelegramFastPath.run(.lastMessages(chat: "Weekend in Rome", count: 2), call: { _, params in
+            references.append(params["chat"] as? String ?? "")
+            return .success(references.count == 1 ? first : other)
+        })
+        XCTAssertEqual(references, ["Weekend in Rome", "11"])
+        guard case .declined = outcome else {
+            return XCTFail("Mixed two chats on successive pages")
+        }
+    }
+
+    func testScopedSearchChecksEveryHitBeforeShowingIt() throws {
+        func hit(_ title: String, _ id: String) -> [String: Any] {
+            ["id": 8, "text": "invoice", "chat": ["id": id, "title": title, "type": "group"]]
+        }
+        let wanted = hit("Weekend in Rome", "11")
+        for results in [[hit("Tennis group", "22")], [wanted, hit("Weekend in Rome", "22")]] {
+            let data = try JSONSerialization.data(withJSONObject: ["results": results])
+            for intent in [TelegramIntent.search(query: "invoice", chat: "Weekend in Rome"), .media(chat: "Weekend in Rome", type: "photo", count: 5)] {
+                guard case .declined = TelegramFastPath.run(intent, call: { _, _ in .success(data) }) else {
+                    return XCTFail("Showed search results from another chat")
+                }
+            }
+        }
     }
 
     func testAShortReplyToTheAgentsQuestionGoesToTheAgent() throws {

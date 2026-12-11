@@ -29,8 +29,11 @@ final class HarnessController {
     private(set) var providerTitle = ""
     private(set) var model = ""
     private(set) var isLocalModel = false
+    private(set) var isRemote = false
     private(set) var usesChatGPTPlan = false
     private(set) var chatGPTAccount: String?
+    private(set) var macAppStatuses: [MacAppPlugin: MacAppStatus] = [:]
+    private(set) var pendingMacApps: Set<MacAppPlugin> = []
     private(set) var macCalendarStatus: MacCalendarStatus = .disconnected
     private(set) var macCalendarPending = false
     private(set) var preferGoogleCalendar = false
@@ -44,6 +47,7 @@ final class HarnessController {
     private(set) var gmailSigningIn = false
     private(set) var googleConfigured = false
     private(set) var phoneConnected = false
+    private(set) var phoneProvider = ""
     private(set) var phoneFrom: String?
     private(set) var phoneCallsToday = 0
     private(set) var phoneBusy = false
@@ -144,6 +148,7 @@ final class HarnessController {
     private(set) var evalRegressions: [String] = []
     private(set) var evaluating: String?
     var telegram = TelegramPermissions()
+    private(set) var telegramReset: StateSealReset?
     var mac = MacPermissions()
     var message: String?
     private(set) var checkingNetwork = false
@@ -194,6 +199,7 @@ final class HarnessController {
         var model = ""
         var setupBlocked: String?
         var installedPlugins: Set<String> = []
+        var backgroundInstalls: [BackgroundInstall] = []
         var requestsToday = 0
         var message: String?
         var provisioned = false
@@ -224,6 +230,7 @@ final class HarnessController {
         update(\.model, state.model)
         update(\.setupBlocked, state.setupBlocked)
         update(\.installedPlugins, state.installedPlugins)
+        update(\.backgroundInstalls, state.backgroundInstalls)
         update(\.requestsToday, state.requestsToday)
         update(\.message, state.message)
         update(\.previewProvisioned, state.provisioned)
@@ -277,11 +284,7 @@ final class HarnessController {
             guard choice.always else {
                 return choice.allowed
             }
-            if choice.allowed, MacMCPServers.remembers(confirmation.script) {
-                harness?.macMCP.alwaysAllow(confirmation)
-            } else {
-                harness?.rememberedAnswers.remember(confirmation, allowed: choice.allowed)
-            }
+            harness?.rememberAnswer(confirmation, allowed: choice.allowed)
             return choice.allowed
         }
         harness?.onCredentialsChanged = { [weak self] in
@@ -333,6 +336,9 @@ final class HarnessController {
         }
         harness?.rememberedAnswers.onChange = { [weak self] in
             Task { @MainActor in self?.refreshRememberedAnswers() }
+        }
+        harness?.onTelegramPermissionsChanged = { [weak self] in
+            Task { @MainActor in self?.reloadSettings() }
         }
         harness?.integrations.onChange = { [weak self] in
             Task { @MainActor in
@@ -479,7 +485,7 @@ final class HarnessController {
     }
 
     var paths: HarnessPaths? { harness?.paths }
-    var isProvisioned: Bool { harness?.paths.isProvisioned ?? previewProvisioned }
+    var isProvisioned: Bool { isRemote || (harness?.paths.isProvisioned ?? previewProvisioned) }
     private var previewProvisioned = false
     private var previewRunning = false
     var isRunning: Bool { harness?.isRunning ?? previewRunning }
@@ -488,16 +494,16 @@ final class HarnessController {
     var canStart: Bool {
         guard harness != nil || rehearsal != nil else { return false }
         let holding = HarnessController.holdsVM(movingStorage: storageProgress != nil, updateStep: agentUpdateStep, startingForUpdate: startingForUpdate)
-        return HarnessController.mayStart(hasModelKey: hasModelKey, isProvisioned: isProvisioned, isRunning: isRunning, movingStorage: holding, phase: phase)
+        return HarnessController.mayStart(hasModelKey: hasModelKey, isProvisioned: isProvisioned, isRunning: isRunning, movingStorage: holding, phase: phase, remote: isRemote)
     }
 
     nonisolated static func holdsVM(movingStorage: Bool, updateStep: AgentUpdateStep?, startingForUpdate: Bool) -> Bool {
         return movingStorage || (updateStep == .restorePoint && !startingForUpdate)
     }
 
-    nonisolated static func mayStart(hasModelKey: Bool, isProvisioned: Bool, isRunning: Bool, movingStorage: Bool, phase: HarnessPhase) -> Bool {
+    nonisolated static func mayStart(hasModelKey: Bool, isProvisioned: Bool, isRunning: Bool, movingStorage: Bool, phase: HarnessPhase, remote: Bool = false) -> Bool {
         guard hasModelKey, isProvisioned, !isRunning, !movingStorage else { return false }
-        return phase == .stopped || phase == .failed
+        return phase == .stopped || phase == .failed || (remote && phase == .notProvisioned)
     }
 
     nonisolated static func restartsWhenAsked(phase: HarnessPhase, movingStorage: Bool) -> Bool {
@@ -556,6 +562,7 @@ final class HarnessController {
         update(\.providerTitle, config.llmProvider?.title ?? config.provider)
         update(\.model, config.model)
         update(\.isLocalModel, config.llmProvider?.isLocal == true)
+        update(\.isRemote, config.isRemoteBackend)
         update(\.usesChatGPTPlan, config.llmProvider?.signIn == true)
         update(\.baseURL, config.llmBaseURL)
         update(\.resources, HarnessResources(config))
@@ -666,6 +673,7 @@ final class HarnessController {
             rehearsal.connect()
             return
         }
+        harness?.ensureSandboxedControlServer()
         harness?.pairingRequested = true
         message = nil
         refresh()
@@ -678,6 +686,11 @@ final class HarnessController {
             bringTelegramForward()
             return
         }
+        activateRunningTelegram(app)
+    }
+
+    private func activateRunningTelegram(_ app: NSRunningApplication) {
+        let pid = app.processIdentifier
         guard let url = app.bundleURL else {
             app.activate()
             return
@@ -692,13 +705,20 @@ final class HarnessController {
     }
 
     private func bringTelegramForward() {
+        if let pid = harness?.telegramProcess, let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated {
+            activateRunningTelegram(app)
+            return
+        }
+        let appStoreReachable = harness?.reachesSandboxedTelegram ?? true
+        let connects: (URL) -> Bool = { url in TelegramApps.app(at: url).map { TelegramApps.connects($0, appStoreReachable: appStoreReachable) } ?? false }
         let running = TelegramApps.allBundleIdentifiers.flatMap { NSRunningApplication.runningApplications(withBundleIdentifier: $0) }.filter { !$0.isTerminated }
-        if let app = running.first {
-            app.activate()
+        if let app = running.first(where: { $0.bundleURL.map(connects) == true }) ?? running.first {
+            activateRunningTelegram(app)
             return
         }
         Task.detached(priority: .userInitiated) {
-            guard let app = TelegramApps.installed().first(where: \.isHarness) else {
+            let installed = TelegramApps.installed()
+            guard let app = installed.first(where: { TelegramApps.connects($0, appStoreReachable: appStoreReachable) }) ?? installed.first(where: \.isHarness) else {
                 return
             }
             await MainActor.run {
@@ -736,8 +756,9 @@ final class HarnessController {
 
     func ensureRunning(restart: Bool = false) {
         guard let harness, hasModelKey, !quitting else { return }
+        update(\.isRemote, harness.runsRemoteBackend)
         let outdated = isProvisioned && harness.paths.imageVersion < GuestScripts.imageVersion
-        if !isProvisioned || (outdated && !harness.isRunning) {
+        if !isRemote && (!isProvisioned || (outdated && !harness.isRunning)) {
             guard phase != .provisioning else { return }
             provision(thenStart: true)
         } else if harness.isRunning {
@@ -1291,7 +1312,7 @@ final class HarnessController {
         let volume: (Notification) -> URL? = { $0.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL }
         volumeObservers.append(center.addObserver(forName: NSWorkspace.willUnmountNotification, object: nil, queue: .main) { [weak self] note in
             MainActor.assumeIsolated {
-                guard let self, let harness = self.harness, let url = volume(note), VMStorage.matches(volume: url, location: harness.paths.externalStorage), harness.isRunning else { return }
+                guard let self, let harness = self.harness, let url = volume(note), VMStorage.matches(volume: url, location: harness.paths.externalStorage), harness.isRunning, !harness.runsRemoteBackend else { return }
                 harness.journal.log("storage", "\(url.lastPathComponent) is being ejected; stopping the VM first")
                 self.resumeAfterMount = true
                 self.stop()
@@ -1311,7 +1332,7 @@ final class HarnessController {
                 harness.noteStorageChanged()
                 self.refresh()
                 self.refreshStorage()
-                if self.resumeAfterMount || (!harness.isRunning && self.hasModelKey) {
+                if !harness.runsRemoteBackend, self.resumeAfterMount || (!harness.isRunning && self.hasModelKey) {
                     self.resumeAfterMount = false
                     self.ensureRunning()
                 }
@@ -1341,10 +1362,10 @@ final class HarnessController {
         }
     }
 
-    func saveCustom(id: String, name: String, baseURL: String, model: String, key: String, completion: @escaping (String?) -> Void) {
+    func saveCustom(id: String, name: String, baseURL: String, model: String, context: String, key: String, api: CustomLLMEndpoint.API, sendsEffort: Bool, completion: @escaping (String?) -> Void) {
         guard let harness else { return }
         DispatchQueue.global().async {
-            let (status, body) = harness.updateCredentials(["provider": id, "name": name, "baseURL": baseURL, "model": model, "apiKey": key])
+            let (status, body) = harness.updateCredentials(["provider": id, "name": name, "baseURL": baseURL, "model": model, "context": context, "apiKey": key, "api": api.rawValue, "effort": sendsEffort])
             DispatchQueue.main.async {
                 completion(status == 200 ? nil : body["error"] as? String ?? L10n.tr("harnessController.couldn.t.connect.the.endpoint"))
             }
@@ -1422,12 +1443,37 @@ final class HarnessController {
     func refreshMacCalendar() {
         guard let harness else { return }
         macCalendarQueue.async {
+            let apps = Dictionary(uniqueKeysWithValues: MacAppPlugin.allCases.map { ($0, harness.macAppStatus($0)) })
             let status = harness.macCalendar.status
             let preferred = harness.integrations.preferGoogleCalendar
             DispatchQueue.main.async {
+                self.update(\.macAppStatuses, apps)
                 self.update(\.macCalendarStatus, status)
                 self.update(\.preferGoogleCalendar, preferred)
             }
+        }
+    }
+
+    func connectMacApp(_ app: MacAppPlugin) {
+        guard let harness, pendingMacApps.insert(app).inserted else { return }
+        harness.connectMacApp(app) { error in
+            DispatchQueue.main.async {
+                self.pendingMacApps.remove(app)
+                if let error { self.message = error.localizedDescription }
+                self.refreshMacCalendar()
+            }
+        }
+    }
+
+    func disconnectMacApp(_ app: MacAppPlugin) {
+        harness?.integrations.setMacAppEnabled(app, false)
+        refreshMacCalendar()
+    }
+
+    func openMacAppPrivacy(_ app: MacAppPlugin) {
+        harness?.integrations.setMacAppEnabled(app, true)
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_\(app.privacyPane)") {
+            NSWorkspace.shared.open(url)
         }
     }
 
@@ -1510,6 +1556,7 @@ final class HarnessController {
         guard let harness else { return }
         DispatchQueue.global().async {
             let calls = harness.phoneCalls
+            let provider = calls.provider.id
             let connected = calls.isConnected
             let from = calls.from
             let today = calls.history.filter { Calendar.current.isDateInToday($0.started) }.count
@@ -1517,6 +1564,7 @@ final class HarnessController {
             let daily = calls.dailyLimit
             let concurrent = calls.concurrentLimit
             DispatchQueue.main.async {
+                if self.phoneProvider != provider { self.phoneProvider = provider }
                 if self.phoneConnected != connected { self.phoneConnected = connected }
                 if self.phoneFrom != from { self.phoneFrom = from }
                 if self.phoneCallsToday != today { self.phoneCallsToday = today }
@@ -1543,6 +1591,14 @@ final class HarnessController {
                 self.refreshPhone()
             }
         }
+    }
+
+    func choosePhoneProvider(_ id: String) {
+        guard let harness, !phoneBusy else { return }
+        if case let .failure(error) = harness.phoneCalls.choose(provider: id) {
+            message = error.localizedMessage
+        }
+        refreshPhone()
     }
 
     func setPhoneOptions(askFirst: Bool? = nil, dailyLimit: Int? = nil, concurrentLimit: Int? = nil, confirmed: Bool = false) {
@@ -1633,6 +1689,7 @@ final class HarnessController {
         guard let paths else { return }
         do {
             telegram = try TelegramPermissions.load(from: paths.telegramPermissions)
+            telegramReset = TelegramPermissions.reset
             mac = try MacPermissions.load(from: paths.macPermissions)
         } catch {
             message = HarnessMessage.text(error)
@@ -1710,10 +1767,30 @@ final class HarnessController {
     func changeTelegram(_ body: (inout TelegramPermissions) -> Void) {
         guard let paths else { return }
         do {
-            telegram = try TelegramPermissions.change(at: paths.telegramPermissions, mirror: paths.sandboxedTelegramPermissions, body)
+            telegram = try TelegramPermissions.change(at: paths.telegramPermissions, mirror: paths.sandboxedTelegramPermissions) { permissions in
+                body(&permissions)
+                StateSeal.current?.clearReset(TelegramPermissions.sealName)
+            }
+            telegramReset = TelegramPermissions.reset
         } catch {
             message = HarnessMessage.text(error)
         }
+    }
+
+    var restorableTelegram: TelegramPermissions? {
+        guard let paths, let url = TelegramPermissions.rejectedURL(nextTo: paths.telegramPermissions, telegramReset) else { return nil }
+        return try? TelegramPermissions.loadUnsealed(from: url)
+    }
+
+    func restoreTelegram(_ restored: TelegramPermissions) {
+        changeTelegram { $0 = restored }
+        if telegramReset == nil {
+            message = L10n.tr("settingsWindow.reset.restored")
+        }
+    }
+
+    func keepTelegramReset() {
+        changeTelegram { _ in }
     }
 
     func changeMac(_ body: (inout MacPermissions) -> Void) {
@@ -1800,9 +1877,17 @@ final class HarnessController {
             })
         }
         if let bot, !first.isSettled {
-            let handle = allowsRemote ? bot.ask(TelegramBotAsk(kind: confirmation.script, title: confirmation.title, text: confirmation.text, action: L10n.tr("harnessController.allow.once"))) { approved in
+            let request = TelegramBotAsk(kind: confirmation.botWebsite ? TelegramBotConfirm.website : confirmation.script, title: confirmation.title, text: confirmation.text, action: confirmation.botWebsite ? CoreL10n.tr("telegramBotConfirm.allow") : L10n.tr("harnessController.allow.once"), always: offerAlways ? CoreL10n.tr("telegramBotConfirm.always.allow") : nil)
+            let handle = allowsRemote && (confirmation.botWebsite || request.kind != TelegramBotConfirm.website) ? bot.ask(request) { answer in
                 guard first.claim() else { return false }
-                prompt.set(approved ? .once : .deny)
+                switch answer {
+                case .approve:
+                    prompt.set(.once)
+                case .always:
+                    prompt.set(offerAlways ? .always : .once)
+                case .decline:
+                    prompt.set(.deny)
+                }
                 done.signal()
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated { panel.get()?.dismiss() }
@@ -1924,7 +2009,19 @@ final class ConfirmationPrompt: NSObject {
         super.init()
         let access = confirmation.script == "accessibility"
         alert.messageText = confirmation.script == "claude-code" || access ? confirmation.title : L10n.tr("harnessController.the.agent.wants.to", L10n.argument(confirmation.title))
-        alert.informativeText = confirmation.text
+        if confirmation.text.utf8.count > 500 || confirmation.text.filter({ $0.isNewline }).count > 6 {
+            let scroll = NSTextView.scrollableTextView()
+            scroll.frame.size = NSSize(width: 480, height: 220)
+            if let text = scroll.documentView as? NSTextView {
+                text.isEditable = false
+                text.font = .systemFont(ofSize: NSFont.systemFontSize)
+                text.string = confirmation.text
+                text.scrollRangeToVisible(NSRange(location: 0, length: 0))
+            }
+            alert.accessoryView = scroll
+        } else {
+            alert.informativeText = confirmation.text
+        }
         alert.alertStyle = .warning
         let allow = alert.addButton(withTitle: access ? L10n.tr("harnessController.open.settings") : L10n.tr("dictationOnboardingView.allow"))
         allow.target = self
@@ -2018,26 +2115,60 @@ struct AgentRepair {
     let run: () -> Void
 }
 
+enum BlockedAgentAction: Equatable {
+    case startAnyway
+    case rebuild
+}
+
 extension HarnessController {
     var agentRepair: AgentRepair? {
-        guard agentUpdateStep == nil, !isBusy, let harness else {
+        guard agentUpdateStep == nil, !isBusy, harness != nil else {
             return nil
         }
-        if (try? harness.loadConfig())?.gatewayBlocked == true, let release = latestAgent ?? harness.desiredAgent {
-            return AgentRepair(title: L10n.tr("homePage.repair.reinstall")) { [weak self] in
-                self?.runAgentUpdate(to: release, trigger: .user)
-            }
+        guard HarnessController.offersRestart(blocked: gatewayBlocked, phase: phase, provisioned: isProvisioned, hasModelKey: hasModelKey) else {
+            return nil
         }
-        if phase == .failed, isProvisioned, hasModelKey {
-            return AgentRepair(title: L10n.tr("homePage.repair.restart")) { [weak self] in
-                self?.ensureRunning(restart: true)
-            }
+        return AgentRepair(title: L10n.tr("homePage.repair.restart")) { [weak self] in
+            self?.ensureRunning(restart: true)
         }
-        return nil
     }
 
-    var canStartBlockedAgent: Bool {
-        return agentUpdateStep == nil && (try? harness?.loadConfig())?.gatewayBlocked == true
+    var gatewayBlocked: Bool {
+        return (try? harness?.loadConfig())?.gatewayBlocked == true
+    }
+
+    var blockedAgentActions: [BlockedAgentAction] {
+        return HarnessController.blockedAgentActions(blocked: gatewayBlocked, running: isRunning, updating: agentUpdateStep != nil)
+    }
+
+    nonisolated static func blockedAgentActions(blocked: Bool, running: Bool, updating: Bool) -> [BlockedAgentAction] {
+        guard blocked, running, !updating else {
+            return []
+        }
+        return [.startAnyway, .rebuild]
+    }
+
+    nonisolated static func offersRestart(blocked: Bool, phase: HarnessPhase, provisioned: Bool, hasModelKey: Bool) -> Bool {
+        return !blocked && phase == .failed && provisioned && hasModelKey
+    }
+
+    func rebuildBlockedAgent() {
+        guard let harness else { return }
+        let rebuild: () -> Void = { [weak self] in
+            guard let self else { return }
+            self.provision(thenStart: self.paired)
+        }
+        guard harness.isRunning else {
+            rebuild()
+            return
+        }
+        harness.journal.log("guard", "rebuilding the VM the integrity check blocked; its disk is kept aside")
+        bootRetry?.cancel()
+        bootRetry = nil
+        restartAfterStop = false
+        stopWaiters.append(rebuild)
+        harness.stop()
+        refresh()
     }
 
     func startBlockedAgent() {
@@ -2057,9 +2188,6 @@ extension HarnessController {
     }
 
     var agentUpdateAvailable: HermesRelease? {
-        if (try? harness?.loadConfig())?.gatewayBlocked == true, let release = latestAgent ?? harness?.desiredAgent {
-            return release
-        }
         guard let latest = latestAgent, let target = latest.version, let installed = agentInstall?.version, installed < target else {
             return nil
         }
@@ -2137,7 +2265,6 @@ extension HarnessController {
             case .upToDate, .aborted:
                 break
             }
-            harness.updateSettled()
             _ = harness.probeAgent()
             harness.endUpdate()
             harness.journal.log("update", outcome.englishMessage)

@@ -8,7 +8,9 @@ extension ToolCatalog {
     public static let tasks = ToolService(id: "tasks", instructions: "Background agent sessions that work on a task while the user keeps chatting, automations (watches and schedules), and custom agents that you and the user can talk to; reports are posted to the user's chat.", unavailable: "background tasks are not available in this mode", timeout: 330, parallelTools: taskParallelTools, tools: [
         tool("start_background_task", "Start work in a separate agent session that runs in the background, so the user can keep chatting with you meanwhile. Use it when the user asks for something to be done in the background, or for long jobs (research, building or deploying a project, monitoring). The session has the same tools but none of this conversation, so the prompt must contain everything needed: goal, context, constraints, paths. Its report is posted to the user's chat when it finishes.",
              ["title": ["type": "string", "description": "Short name shown to the user, e.g. \"Weather bot deploy\"."], "prompt": ["type": "string", "description": "Complete, self-contained instructions for the background session."]], required: ["title", "prompt"]),
-        tool("list_background_tasks", "Background tasks with their status (running, finished, failed), running time and report.", [:]),
+        tool("list_background_tasks", "Background tasks with their status (running, finished, failed, stopped), running time and report.", [:]),
+        tool("stop_background_task", "Stop a running background task when the user asks to stop or cancel it. Its session is cancelled right away, its result is discarded and nothing more from it is posted. The reply says whether it stopped or had already ended; tell the user in one short line.",
+             ["id": ["type": "integer", "description": "The task id from start_background_task or list_background_tasks."]], required: ["id"]),
         tool("watch_chat", "Watch a Telegram chat for the user: every few minutes Dictator reads new messages there and asks a separate agent session whether they matter by the user's instructions; only important ones are posted to the user's chat. Use it for requests like \"look at Design Team and tell me if something important comes up\". Use these automations instead of cron jobs, sleep loops or your own schedulers.",
              ["chat": ["type": "string", "description": "The chat to watch: @username, title or id, as for read_messages."], "title": ["type": "string", "description": "Optional short name shown to the user; defaults to the chat."], "instructions": ["type": "string", "description": "What counts as important, in the user's words, e.g. \"anything about the release or messages mentioning me\"."], "every_minutes": ["type": "integer", "description": "How often to check, 1 to 1440. Default 5."], "agent": agentParameter], required: ["chat"]),
         tool("schedule_task", "Run a prompt later or on a repeat (a reminder, a daily digest, a recurring check) in its own agent session; its answer is posted to the user's chat. Give at, in_minutes, or every_minutes (with at or in_minutes for the first run). For checks, the session can answer NOTHING to stay quiet. Use this instead of cron, at or sleep in the VM.",
@@ -39,7 +41,7 @@ extension ToolCatalog {
              ["id": ["type": "integer", "description": "The mission id."], "name": ["type": "string"], "channel": ["type": "string", "description": "telegram, email, phone, website or other."], "address": ["type": "string", "description": "@username, chat id, email, phone or URL."], "status": ["type": "string", "enum": Missions.contactStatuses], "note": ["type": "string"], "offer": ["type": "string", "description": "Their offer in short: price, dates, conditions, deadline to accept."], "contacted": ["type": "boolean", "description": "true when you just sent them a message."], "follow_up_minutes": ["type": "integer", "description": "Wake me to follow up after this many minutes without an answer; 0 cancels. Typical: 1440 for businesses, 120 for staff."], "follow_up": ["type": "string", "description": "What to do at the follow-up."]], required: ["id", "name"]),
         tool("update_agent", "Rename a custom agent or change its instructions or speed.", ["agent": ["type": "string", "description": "The agent's name or id."], "name": ["type": "string"], "instructions": ["type": "string"], "speed": ["type": "string", "enum": ["auto", "fast", "deep"], "description": "fast: a quick, cheap model for simple jobs; deep: the main model thinking harder; auto (default): picked per message."]], required: ["agent"]),
         tool("remove_agent", "Delete a custom agent.", ["agent": ["type": "string", "description": "The agent's name or id."]], required: ["agent"]),
-        tool("create_hook", "Wire a custom agent or instructions into the Telegram app itself, so they run by themselves whenever the user does something there, outside this chat. Events: " + AppHook.Event.allCases.map { "\($0.rawValue): \($0.summary)" }.joined(separator: "; ") + ". For before_send, every message the user sends (in all chats, or only the chats listed) is rewritten before it goes out, e.g. fix grammar and typos, translate work chats to English, soften the tone; the message box glows while it runs, and the user's own text is sent if it fails or takes too long. before_edit does the same when the user edits a message, before_caption for the caption of photos, videos and files, and before_story_post for a story caption. message_received runs you (or the agent) a few seconds after new messages arrive in the chats listed, or in any one-to-one chat when chats is left out, and posts your short note to this chat unless you answer NOTHING; use it for things like \"tell me right away when my landlord writes\", \"when someone asks about the meeting, reply with the Zoom link\" or \"save every receipt someone sends me\". It runs list group chats explicitly. mention_received is the same for messages that mention the user or reply to them, and covers every group when chats is left out (\"tell me when someone needs me in the work groups\"). message_sent, chat_opened and link_opened run you after the user sends messages, opens a chat or opens a web link (in every chat unless chats are listed), e.g. \"keep a reading list of the links I open\" or \"when I open the team chat, tell me what I missed\". call_ended runs you after a call ends (\"after a call with a client, remind me to send a follow-up\"). voice_received runs you on voice messages and round videos, in one-to-one chats unless chats are listed (\"summarize long voice notes for me\"). gift_received runs you when the user gets a gift (\"draft a thank-you for gifts\"). member_joined runs you when people join a group (\"welcome new members of my group\"). download_finished runs you when a file finishes downloading (\"move downloaded invoices to my Invoices folder\"). Use it whenever the user wants their messages changed automatically (\"always fix my grammar\", \"make my messages to my boss polite\"); a hook for both sending and editing is two hooks. Prefer a custom agent the user made for the job; otherwise give the instructions directly. To put a custom agent into a Telegram chat or group (\"add Oleg here\"), use add_agent_to_chat, not create_hook.",
+        tool("create_hook", "Wire a custom agent or instructions into the Telegram app itself, so they run by themselves whenever the user does something there, outside this chat. Events: " + AppHook.Event.allCases.map { "\($0.rawValue): \($0.summary)" }.joined(separator: "; ") + ". For before_send, every message the user sends (in all chats, or only the chats listed) is rewritten before it goes out, e.g. fix grammar and typos, translate work chats to English, soften the tone; the message box glows while it runs, and the user's own text is sent if it fails or takes too long. before_edit does the same when the user edits a message, before_caption for the caption of photos, videos and files, and before_story_post for a story caption. message_received runs you (or the agent) a few seconds after new messages arrive in the chats listed, or in any one-to-one chat when chats is left out, and posts your short note to this chat unless you answer NOTHING; use it for things like \"tell me right away when my landlord writes\", \"when someone asks about the meeting, prepare a reply with the Zoom link\" or \"save every receipt someone sends me\". A reply a hook writes after reading someone's message always asks the user before it is sent, even with full access, because it follows text from outside the conversation; tell the user so when they ask for automatic replies. It runs list group chats explicitly. mention_received is the same for messages that mention the user or reply to them, and covers every group when chats is left out (\"tell me when someone needs me in the work groups\"). message_sent, chat_opened and link_opened run you after the user sends messages, opens a chat or opens a web link (in every chat unless chats are listed), e.g. \"keep a reading list of the links I open\" or \"when I open the team chat, tell me what I missed\". call_ended runs you after a call ends (\"after a call with a client, remind me to send a follow-up\"). voice_received runs you on voice messages and round videos, in one-to-one chats unless chats are listed (\"summarize long voice notes for me\"). gift_received runs you when the user gets a gift (\"draft a thank-you for gifts\"). member_joined runs you when people join a group (\"welcome new members of my group\"). download_finished runs you when a file finishes downloading (\"move downloaded invoices to my Invoices folder\"). Use it whenever the user wants their messages changed automatically (\"always fix my grammar\", \"make my messages to my boss polite\"); a hook for both sending and editing is two hooks. Prefer a custom agent the user made for the job; otherwise give the instructions directly. To put a custom agent into a Telegram chat or group (\"add Oleg here\"), use add_agent_to_chat, not create_hook.",
              ["event": ["type": "string", "enum": AppHook.Event.allCases.map(\.rawValue), "description": "When it runs."], "instructions": ["type": "string", "description": "What to do with the message, e.g. \"Fix grammar, spelling and punctuation; change nothing else.\" Optional when agent is given."], "agent": ["type": "string", "description": "A custom agent (name or id, see list_agents) whose role and instructions it runs with."], "chats": ["type": "array", "items": ["type": "string"], "description": "Numeric chat ids (from list_chats or chat_info) it is limited to. Leave out for every chat."], "title": ["type": "string", "description": "Short name shown to the user, e.g. \"Grammar\"."]], required: ["event"]),
         tool("add_agent_to_chat", "Add a custom agent to a Telegram chat or group, so it is in that chat: its avatar joins the header of the assistant chat for that Telegram chat, it answers there when a message starts with its name (\"Oleg, …\"), and it tells the user when someone in the chat mentions or replies to them. Use it for \"add <agent> here\", \"put the translator in the work group\" and the same in any language; never watch_chat, schedule_task or create_hook for that. The agent must already exist (list_agents); if it does not, ask the user whether to create it first, never create one silently. In an assistant chat that belongs to a Telegram chat, here is the chat id from its context line.",
              ["agent": ["type": "string", "description": "The custom agent's name or id."], "chat": ["type": "string", "description": "The Telegram chat's numeric id (from the context line, list_chats or chat_info)."]], required: ["agent", "chat"]),
@@ -74,6 +76,7 @@ final class TaskToolHandler: ToolHandler {
     private let lock = NSLock()
     private var chains: [String: [Int]] = [:]
     private var depths: [String: Int] = [:]
+    private var automaticKeys: Set<String> = []
     let calling: (String) -> ActiveCaller
 
     init(tasks: BackgroundTasks?, automations: Automations?, agents: CustomAgents?, missions: Missions? = nil, timers: ChatTimers? = nil, appHooks: AppHooks? = nil, groups: AgentGroups? = nil, account: @escaping (String) -> String?, callingSession: ((String) -> String?)? = nil, calling: ((String) -> ActiveCaller)? = nil) {
@@ -103,6 +106,9 @@ final class TaskToolHandler: ToolHandler {
         case "list_background_tasks":
             guard let tasks else { return .fail(ToolCatalog.tasks.unavailable) }
             return .ok(["tasks": tasks.all.reversed().map(\.json)])
+        case "stop_background_task":
+            guard let tasks else { return .fail(ToolCatalog.tasks.unavailable) }
+            return stopBackgroundTask(arguments.int("id"), tasks: tasks)
         case "mission_create", "mission_list", "mission_get", "mission_update", "mission_contact":
             return mission(tool, arguments)
         case "set_timer", "list_timers", "cancel_timer":
@@ -120,6 +126,28 @@ final class TaskToolHandler: ToolHandler {
             return .from(loops.next(session: callingSession(tool), delay: arguments.int("delay_seconds"), reason: arguments.optionalString("reason"), stop: arguments.bool("stop") ?? false, quiet: arguments.bool("quiet") ?? false)) { $0 }
         default:
             return .fail("unknown tasks action")
+        }
+    }
+
+    private func stopBackgroundTask(_ id: Int?, tasks: BackgroundTasks) -> ToolReply {
+        guard let id else {
+            return .fail("id is required: the task id from list_background_tasks")
+        }
+        guard let current = tasks.task(id: id) else {
+            return .fail("no background task #\(id); list_background_tasks shows the ids")
+        }
+        guard current.status == .running else {
+            return .ok(["id": id, "title": current.title, "stopped": false, "status": current.status.rawValue, "message": "It had already ended (\(current.status.rawValue)), so there was nothing to stop."])
+        }
+        switch tasks.stop(id: id) {
+        case let .success(task):
+            return .ok(["id": task.id, "title": task.title, "stopped": true, "status": task.status.rawValue, "message": "Stopped: its session was cancelled, its result is discarded and nothing more from it will be posted."])
+        case let .failure(error):
+            let latest = tasks.task(id: id)
+            guard let latest, latest.status != .running else {
+                return .fail(error.message)
+            }
+            return .ok(["id": id, "title": latest.title, "stopped": false, "status": latest.status.rawValue, "message": "It ended before it could be stopped (\(latest.status.rawValue))."])
         }
     }
 
@@ -214,14 +242,17 @@ final class TaskToolHandler: ToolHandler {
         if agent == nil, !from.isEmpty {
             agent = agents?.find(from)
         }
+        let origin = session.map { tasks?.originSession($0) ?? $0 }
         lock.lock()
         var (chain, answering, floor) = TaskToolHandler.chain(of: session, agent: agent?.id, open: chains, depths: depths)
+        let inherited = [session, origin].contains { $0.map(automaticKeys.contains) ?? false }
         lock.unlock()
         if let agent, !chain.contains(agent.id) {
             chain.append(agent.id)
         }
-        let origin = session.map { tasks?.originSession($0) ?? $0 }
-        return Caller(session: session, agent: agent, chain: chain, automatic: origin.map(AppHooks.capsWrites) ?? false, sessionAgent: sessionAgent, called: called, answering: answering, depth: max(chain.count, floor), ambiguous: found.ambiguous)
+        let delegated = session.map { tasks?.delegatedByAutomaticRun(runKey: $0) ?? false } ?? false
+        let automatic = inherited || delegated || (origin.map(AppHooks.capsWrites) ?? false)
+        return Caller(session: session, agent: agent, chain: chain, automatic: automatic, sessionAgent: sessionAgent, called: called, answering: answering, depth: max(chain.count, floor), ambiguous: found.ambiguous)
     }
 
     static let automaticRun = " started by a hook or an automation, which may pass on text written by someone other than the user,"
@@ -287,6 +318,9 @@ final class TaskToolHandler: ToolHandler {
         if caller.depth > caller.chain.count {
             depths[key] = caller.depth + 1
         }
+        if caller.automatic {
+            automaticKeys.insert(key)
+        }
         lock.unlock()
         let progress = AgentAskProgress(tool: tool, agent: agent.name, title: count > 1 ? CoreL10n.tr("task.askAgents", count) : nil, prefixed: count > 1)
         progress.begin()
@@ -295,6 +329,7 @@ final class TaskToolHandler: ToolHandler {
             lock.lock()
             chains[key] = nil
             depths[key] = nil
+            automaticKeys.remove(key)
             lock.unlock()
         }
         return agents.ask(agent, message: message, from: caller.description, busy: busy, session: key, sender: caller.sessionAgent, callerChat: callerChat(caller), callerSession: caller.session, calledAt: caller.called, announces: caller.isKnown, onProgress: { progress.note($0) })

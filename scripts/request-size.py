@@ -109,7 +109,7 @@ def replay(root, guest, context):
             assert context.requested_history(restore) == {inner["ref"]}
         soul = guest["soul"] if after else guest["handbook"]
         if not after:
-            soul = soul.replace("Use tool_call directly for known deferred names and arguments. Use tool_search to find others and tool_describe for their schemas.",
+            soul = soul.replace("Use tool_call directly for known deferred names and arguments. Reuse earlier tool descriptions. Search for unknown tools and describe only missing parameters.",
                                 "When tools sit behind tool_search, the catalog lists each tool's arguments in parentheses (* = required): call tool_call directly with those names (chat takes a chat id, @username or title), without tool_describe; describe a tool only if a call fails.")
         parts, identity = system_prompt(soul, tools, home)
         if not after:
@@ -157,7 +157,7 @@ def replay(root, guest, context):
                 for request_body in requests:
                     messages = list(request_body["messages"])
                     for start, count, note in reversed(request_body.get("extra_body", {}).get("dictator_fold_batches", [])):
-                        messages[start:start + count] = [{"role": "assistant", "content": note}]
+                        messages[start:start + count] = context.folded_tool_result(messages[start], note)
                     text = serialized({"messages": messages, "tools": request_body["tools"]}).decode()
                     estimates.append(len(tokenizer.encode_ordinary(text.replace("data:image/png;base64," + screenshot, "[image]"))))
                 print("Text token estimate", name, estimates, "total", sum(estimates))
@@ -169,11 +169,11 @@ def replay(root, guest, context):
             schemas = {t["function"]["name"]: len(serialized(dict(t["function"], type="function"))) for t in message["tools"]}
             print(version, label, "instructions UTF-8", size(prompt), {"SOUL loaded": size(identity), "other stable": size(parts["stable"]) - size(identity),
                   "workspace": size(parts["context"]), "skill index": size(skills), "other incl separators": size(prompt) - size(parts["stable"]) - size(parts["context"]) - size(skills)}, "schemas", schemas)
-            counts = dict(user=0, assistant=0, calls=0, arguments=0, results=0, images=0, memories=size(memory), skills=0, files=0)
+            counts = dict(user=0, assistant=0, system=0, calls=0, arguments=0, results=0, images=0, memories=size(memory), skills=0, files=0)
             ids = {}
             wire = list(message["messages"])
             for start, length, note in reversed(message.get("extra_body", {}).get("dictator_fold_batches", [])):
-                wire[start:start + length] = [{"role": "assistant", "content": note}]
+                wire[start:start + length] = context.folded_tool_result(wire[start], note)
             for m in wire[1:]:
                 body = m.get("content") or ""
                 for call in m.get("tool_calls", []):

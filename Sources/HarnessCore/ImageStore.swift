@@ -3,7 +3,7 @@ import CryptoKit
 
 public struct ImageStore {
     public static let imageDirectory = "https://cloud.debian.org/images/cloud/trixie/latest"
-    public static let archiveName = "debian-13-genericcloud-arm64.tar.xz"
+    public static let archiveName = "debian-13-genericcloud-\(GuestArchitecture.debian).tar.xz"
 
     private let paths: HarnessPaths
     private let journal: Journal
@@ -66,8 +66,8 @@ public struct ImageStore {
         guard paths.isProvisioned, manager.fileExists(atPath: paths.disk.path) else {
             return
         }
-        try Harness.keepAsResetCopy(paths)
-        journal.log("image", "kept the agent's previous disk as \(paths.diskBackup.lastPathComponent) before rebuilding")
+        let copy = try Harness.keepAsResetCopy(paths)
+        journal.log("image", "kept the agent's previous disk as \(copy.lastPathComponent) before rebuilding")
     }
 
     public func makeSeed(userData: String, metaData: String) throws {

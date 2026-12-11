@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 public protocol TelegramBotSecrets {
@@ -62,6 +63,8 @@ public struct TelegramBotStatus: Equatable {
     public var inlineFeedback = false
     public var pairingBurned = false
     public var conflict: Date?
+    public var topics: TelegramBotTopics?
+    public var topicsBusy = false
 
     public init() {}
 }
@@ -81,8 +84,51 @@ public final class TelegramBotRunner {
         return key.count == singleUseLength && key.hasPrefix(singleUsePrefix) && key.dropFirst().allSatisfy(\.isNumber)
     }
 
+    public static let groupPrefix = "-26828"
+
+    public static func groupChat(_ chat: Int64, thread: Int64?) -> String {
+        let digest = SHA256.hash(data: Data("\(chat):\(thread ?? 0)".utf8))
+        let number = digest.prefix(8).reduce(UInt64(0)) { $0 << 8 | UInt64($1) } % 1_000_000_000_000
+        let digits = String(number)
+        return groupPrefix + String(repeating: "0", count: singleUseLength - groupPrefix.count - digits.count) + digits
+    }
+
+    public static func isGroupChat(_ key: String) -> Bool {
+        return key.count == singleUseLength && key.hasPrefix(groupPrefix) && key.dropFirst().allSatisfy(\.isNumber)
+    }
+
+    public static let topicPrefix = "-26829"
+    static let topicLimit: Int64 = 1_000_000_000_000
+
+    public static func topicChat(_ thread: Int64?) -> String {
+        guard let thread, thread > 0, thread < topicLimit else {
+            return chat
+        }
+        let digits = String(thread)
+        return topicPrefix + String(repeating: "0", count: singleUseLength - topicPrefix.count - digits.count) + digits
+    }
+
+    public static func topic(of key: String) -> Int64? {
+        guard key.count == singleUseLength, key.hasPrefix(topicPrefix), key.dropFirst().allSatisfy(\.isNumber), let thread = Int64(key.dropFirst(topicPrefix.count)), thread > 0 else {
+            return nil
+        }
+        return thread
+    }
+
+    public static func isTopicChat(_ key: String) -> Bool {
+        return topic(of: key) != nil
+    }
+
+    public static func sessionKey(_ key: String) -> String {
+        return "telegram-chat-" + (topic(of: key).map { "\(chat)-topic-\($0)" } ?? key)
+    }
+
     public static func isBotChat(_ key: String) -> Bool {
-        return chats.contains(key) || isSingleUse(key)
+        return chats.contains(key) || isSingleUse(key) || isGroupChat(key) || isTopicChat(key)
+    }
+
+    public static func isOwnerSession(_ key: String) -> Bool {
+        return key == chat || isGroupChat(key) || isTopicChat(key)
     }
     public static let title = CoreL10n.tr("telegramBot.title")
     public static let pollTimeout = 25
@@ -132,6 +178,8 @@ public final class TelegramBotRunner {
     private var lastPolled: Date?
     public var serverlessConsent: TelegramBotServerlessConsent?
     private var activeChat: String?
+    private var turnThread: Int64?
+    private var topicsPending: TelegramBotTopics?
     private var turnConfirmations: Set<String> = []
     private var asks: [String: PendingAsk] = [:]
     private var answers: [String: TelegramBotPostedAnswer] = [:]
@@ -152,8 +200,9 @@ public final class TelegramBotRunner {
         let ask: TelegramBotAsk
         let owner: TelegramBotOwner
         let expires: Date
-        let onAnswer: (Bool) -> Bool
+        let onAnswer: (TelegramBotConfirm.Answer) -> Bool
         let onUnposted: () -> Void
+        let thread: Int64?
         var message: Int64?
         var outcome: TelegramBotConfirm.Outcome?
         var shown: TelegramBotConfirm.Outcome?
@@ -179,6 +228,9 @@ public final class TelegramBotRunner {
     public var describeImage: ((_ data: Data, _ mimeType: String) -> String?)?
     public var guestWeb: ((_ session: String, _ links: TelegramBotGuestLinks, _ open: [String], _ search: String, _ fallback: [String]) -> TelegramBotGuestWebResult)?
     public var sendToChat: ((_ chat: String, _ text: String) -> Result<Void, HarnessFailure>)?
+    public var designChange: ((_ chat: String) -> DesignChange?)?
+    public var designHistory: ((_ action: String, _ screen: String) -> Result<[String: Any], HarnessFailure>)?
+    private var designCards: [String: TelegramBotDesignCard] = [:]
     public var macLanguages: () -> [String] = TelegramBotLanguages.mac
     public var onChange: (() -> Void)?
     private(set) var loops = 0
@@ -224,7 +276,41 @@ public final class TelegramBotRunner {
         status.inlineFeedback = settings.inlineFeedback == true
         status.pairingBurned = owner == nil && pairing.burned
         status.conflict = conflictAt.flatMap { now().timeIntervalSince($0) < TelegramBotRunner.conflictMemory ? $0 : nil }
+        status.topics = topicsPending ?? bot?.topics
+        status.topicsBusy = topicsPending != nil
         return status
+    }
+
+    public func setTopics(_ topics: TelegramBotTopics) -> Result<Void, HarnessFailure> {
+        condition.lock()
+        guard machine.isRunning, machine.validated, let token, bot != nil else {
+            condition.unlock()
+            return .failure(HarnessFailure(CoreL10n.message("telegramBot.topics.offline")))
+        }
+        guard topicsPending == nil else {
+            condition.unlock()
+            return .failure(HarnessFailure(CoreL10n.message("telegramBot.topics.busy")))
+        }
+        topicsPending = topics
+        let current = generation
+        condition.unlock()
+        notify()
+        let result = TelegramBotAPI(transport: transport, token: token).setMySettings(topics: topics)
+        condition.lock()
+        topicsPending = nil
+        if case .success = result, current == generation {
+            bot?.topics = topics
+        }
+        condition.unlock()
+        notify()
+        switch result {
+        case .success:
+            journal.log("telegram-bot", "topics in the bot chat are now \(topics.enabled ? "on" : "off") (users create topics: \(topics.usersCreate), sidebar: \(topics.sidebar))")
+            return .success(())
+        case let .failure(error):
+            journal.log("telegram-bot", "couldn't change the bot's topic settings: \(error.description)")
+            return .failure(HarnessFailure(CoreL10n.message("telegramBot.topics.failed", CoreL10n.Message(english: error.description, localized: error.localizedDescription))))
+        }
     }
 
     public var identity: [String: Any] {
@@ -423,7 +509,8 @@ public final class TelegramBotRunner {
     }
 
     @discardableResult
-    public func deliver(_ text: String) -> Bool {
+    public func deliver(_ text: String, chat: String? = nil) -> Bool {
+        let thread = chat.flatMap(TelegramBotRunner.topic(of:))
         condition.lock()
         let target = owner
         let api = token.map { TelegramBotAPI(transport: transport, token: $0) }
@@ -434,16 +521,18 @@ public final class TelegramBotRunner {
             return true
         }
         outbox.async { [weak self] in
-            self?.send(TelegramBotReplyStream.parts(text), to: target.chatId, api: api)
+            self?.send(TelegramBotReplyStream.parts(text), to: target.chatId, thread: thread, api: api)
         }
         return true
     }
 
     @discardableResult
     public func deliver(params: [String: Any]) -> Bool {
+        let chat = params["chat"] as? String
         guard params["file"] != nil || params["widget"] != nil else {
-            return deliver(params["text"] as? String ?? "")
+            return deliver(params["text"] as? String ?? "", chat: chat)
         }
+        let thread = chat.flatMap(TelegramBotRunner.topic(of:))
         condition.lock()
         let target = owner
         let api = token.map { TelegramBotAPI(transport: transport, token: $0) }
@@ -453,12 +542,12 @@ public final class TelegramBotRunner {
             journal.log("telegram-bot", "dropped a file or widget for the bot chat: the bot is off or not paired")
             return true
         }
-        let steps = TelegramBotOutgoing.plan(params, chat: target.chatId)
+        let steps = TelegramBotOutgoing.plan(params, chat: target.chatId, thread: thread)
         if steps.isEmpty {
             journal.log("telegram-bot", "dropped a file for the bot chat: its data couldn't be read")
         }
         outbox.async { [weak self] in
-            self?.post(steps, to: target.chatId, api: api)
+            self?.post(steps, to: target.chatId, thread: thread, api: api)
         }
         return true
     }
@@ -470,24 +559,26 @@ public final class TelegramBotRunner {
             return
         }
         turnConfirmations.insert(title)
+        let thread = turnThread
         condition.unlock()
         let api = TelegramBotAPI(transport: transport, token: token)
         let text = CoreL10n.tr("telegramBotRunner.dictator.is.asking.on.your.mac.confirm.or", CoreL10n.argument(title.prefix(200)))
         outbox.async { [weak self] in
-            self?.send([text], to: target.chatId, api: api)
+            self?.send([text], to: target.chatId, thread: thread, api: api)
         }
     }
 
-    public func ask(_ ask: TelegramBotAsk, timeout: TimeInterval = TelegramBotConfirm.timeout, onAnswer: @escaping (Bool) -> Bool, onUnposted: @escaping () -> Void = {}) -> TelegramBotRemoteAsk? {
+    public func ask(_ ask: TelegramBotAsk, timeout: TimeInterval = TelegramBotConfirm.timeout, onAnswer: @escaping (TelegramBotConfirm.Answer) -> Bool, onUnposted: @escaping () -> Void = {}) -> TelegramBotRemoteAsk? {
         condition.lock()
-        guard TelegramBotConfirm.allowsRemote(ask.kind), turnRunning, !(activeChat.map(TelegramBotRunner.isSingleUse) ?? false), machine.isRunning, let target = owner, let token else {
+        let eligible = ask.kind == TelegramBotConfirm.website || (turnRunning && !(activeChat.map(TelegramBotRunner.isSingleUse) ?? false))
+        guard TelegramBotConfirm.allowsRemote(ask.kind), eligible, machine.isRunning, let target = owner, let token else {
             condition.unlock()
             return nil
         }
         let moment = now()
         asks = asks.filter { $0.value.expires.addingTimeInterval(TelegramBotConfirm.keep) > moment }
         let key = TelegramBotConfirm.token()
-        asks[key] = PendingAsk(ask: ask, owner: target, expires: moment.addingTimeInterval(timeout), onAnswer: onAnswer, onUnposted: onUnposted)
+        asks[key] = PendingAsk(ask: ask, owner: target, expires: moment.addingTimeInterval(timeout), onAnswer: onAnswer, onUnposted: onUnposted, thread: turnThread)
         turnConfirmations.insert(ask.title)
         condition.unlock()
         let api = TelegramBotAPI(transport: transport, token: token)
@@ -514,7 +605,7 @@ public final class TelegramBotRunner {
             return
         }
         condition.unlock()
-        let result = api.sendMessage(chat: pending.owner.chatId, formatted: TelegramBotConfirm.body(pending.ask, last: TelegramBotConfirm.footer), markup: TelegramBotConfirm.keyboard(pending.ask, token: key))
+        let result = api.sendMessage(chat: pending.owner.chatId, formatted: TelegramBotConfirm.body(pending.ask, last: TelegramBotConfirm.footer), markup: TelegramBotConfirm.keyboard(pending.ask, token: key), thread: pending.thread)
         condition.lock()
         guard case let .success(id) = result else {
             let dropped = asks.removeValue(forKey: key)
@@ -562,7 +653,9 @@ public final class TelegramBotRunner {
             return
         }
         condition.unlock()
-        if case let .failure(error) = api.editMessageText(chat: pending.owner.chatId, message: message, formatted: TelegramBotConfirm.body(pending.ask, last: outcome.line), markup: ["inline_keyboard": [[Any]]()]) {
+        let retry = pending.ask.kind == TelegramBotConfirm.website && (outcome == .approvedHere || outcome == .alwaysHere || outcome == .approvedOnMac)
+        let last = retry ? outcome.line + " " + CoreL10n.tr("telegramBotConfirm.retry.lookup") : outcome.line
+        if case let .failure(error) = api.editMessageText(chat: pending.owner.chatId, message: message, formatted: TelegramBotConfirm.body(pending.ask, last: last), markup: ["inline_keyboard": [[Any]]()]) {
             journal.log("telegram-bot", "couldn't update the question in the bot: \(error.description)")
             return
         }
@@ -572,6 +665,10 @@ public final class TelegramBotRunner {
     }
 
     private func answer(_ callback: TelegramBotCallback, api: TelegramBotAPI) {
+        if let button = TelegramBotDesignButton.parse(callback.data) {
+            pressDesign(button, callback: callback, api: api)
+            return
+        }
         if let button = TelegramBotHoldButton.parse(callback.data) {
             decide(button, callback: callback, api: api)
             return
@@ -592,14 +689,22 @@ public final class TelegramBotRunner {
             api.answerCallbackQuery(callback.id, text: TelegramBotConfirm.expiredAnswer)
             return
         }
+        let answer: TelegramBotConfirm.Answer = parsed.answer == .always && pending.ask.always == nil ? .approve : parsed.answer
         asks[parsed.token]?.answering = true
         condition.unlock()
-        let counted = pending.onAnswer(parsed.approve)
+        let counted = pending.onAnswer(answer)
         condition.lock()
         asks[parsed.token]?.answering = false
         let shows = counted && asks[parsed.token] != nil && asks[parsed.token]?.outcome == nil
         if shows {
-            asks[parsed.token]?.outcome = parsed.approve ? .approvedHere : .declinedHere
+            switch answer {
+            case .approve:
+                asks[parsed.token]?.outcome = .approvedHere
+            case .always:
+                asks[parsed.token]?.outcome = .alwaysHere
+            case .decline:
+                asks[parsed.token]?.outcome = .declinedHere
+            }
         }
         condition.unlock()
         guard counted else {
@@ -607,7 +712,7 @@ public final class TelegramBotRunner {
             api.answerCallbackQuery(callback.id, text: TelegramBotConfirm.expiredAnswer)
             return
         }
-        journal.log("telegram-bot", "the owner \(parsed.approve ? "approved" : "declined") \(pending.ask.kind) in the bot")
+        journal.log("telegram-bot", "the owner \(answer == .always ? "always allowed" : answer.approved ? "approved" : "declined") \(pending.ask.kind) in the bot")
         api.answerCallbackQuery(callback.id, text: nil)
         if shows {
             outbox.async { [weak self] in
@@ -786,7 +891,7 @@ public final class TelegramBotRunner {
 
     enum Effect: Equatable {
         case callback(TelegramBotCallback)
-        case send(chat: Int64, text: String)
+        case send(chat: Int64, text: String, thread: Int64? = nil)
         case run(TelegramBotIncoming, owner: TelegramBotOwner)
         case stop
         case group(TelegramBotGroupCommand, owner: TelegramBotOwner)
@@ -882,20 +987,20 @@ public final class TelegramBotRunner {
             owner = paired
             journal.log("telegram-bot", "paired with Telegram user \(user.id)")
             return [.send(chat: chat, text: TelegramBotRunner.pairedReply)]
-        case let .owner(text):
+        case let .owner(text, thread):
             guard let owner else { return [] }
-            return [.run(TelegramBotIncoming(caption: text), owner: owner)]
+            return [.run(TelegramBotIncoming(caption: text, thread: thread), owner: owner)]
         case let .ownerMedia(incoming):
             guard let owner else { return [] }
             return [.run(incoming, owner: owner)]
         case .ownerStop:
             return [.stop]
-        case .ownerHello:
-            return owner.map { [.send(chat: $0.chatId, text: TelegramBotRunner.helloReply)] } ?? []
-        case let .ownerNotice(notice):
+        case let .ownerHello(thread):
+            return owner.map { [.send(chat: $0.chatId, text: TelegramBotRunner.helloReply, thread: thread)] } ?? []
+        case let .ownerNotice(notice, thread):
             guard let owner else { return [] }
             journal.log("telegram-bot", "didn't run a message from the owner (\(notice.rawValue))")
-            return [.send(chat: owner.chatId, text: TelegramBotRunner.text(for: notice))]
+            return [.send(chat: owner.chatId, text: TelegramBotRunner.text(for: notice), thread: thread)]
         case let .ownerCommand(command):
             guard let owner else { return [] }
             journal.log("telegram-bot", "/\(command.kind.rawValue) from the owner in group \(command.chat) (\(command.argument.count) chars)")
@@ -979,8 +1084,8 @@ public final class TelegramBotRunner {
                 outbox.async { [weak self] in
                     self?.refuse(callback, api: api)
                 }
-            case let .send(chat, text):
-                send([text], to: chat, api: api)
+            case let .send(chat, text, thread):
+                send([text], to: chat, thread: thread, api: api)
             case .stop:
                 journal.log("telegram-bot", "the owner asked to stop the running answer")
                 stopTurn?()
@@ -991,7 +1096,7 @@ public final class TelegramBotRunner {
             case let .group(command, target):
                 guard let message = placeholders[index] else { continue }
                 turns.async { [weak self] in
-                    self?.runSingle(TelegramBotRequest(text: command.prompt), own: command.argument, surface: .ephemeral(api, chat: command.chat, receiver: target.userId, message: message), owner: target, api: api, generation: current, subject: "/\(command.kind.rawValue)", answer: (command, message))
+                    self?.runSingle(TelegramBotRunner.groupRequest(command), own: command.argument, surface: .ephemeral(api, chat: command.chat, receiver: target.userId, message: message), owner: target, api: api, generation: current, subject: "/\(command.kind.rawValue)", answer: (command, message))
                 }
             case let .inline(query):
                 answerInline(query, api: api)
@@ -1016,7 +1121,7 @@ public final class TelegramBotRunner {
         return machine.isRunning && owner == target && generation == current
     }
 
-    private func beginTurn(asking key: String?, active: String?, owner target: TelegramBotOwner, generation current: Int) -> Bool {
+    private func beginTurn(asking key: String?, active: String?, thread: Int64? = nil, owner target: TelegramBotOwner, generation current: Int) -> Bool {
         condition.lock()
         defer { condition.unlock() }
         guard machine.isRunning, owner == target, generation == current else {
@@ -1028,6 +1133,7 @@ public final class TelegramBotRunner {
         }
         turnRunning = true
         activeChat = active
+        turnThread = thread
         upcoming = key
         return true
     }
@@ -1042,6 +1148,7 @@ public final class TelegramBotRunner {
         condition.lock()
         turnRunning = false
         activeChat = nil
+        turnThread = nil
         upcoming = nil
         turnConfirmations = []
         condition.unlock()
@@ -1070,11 +1177,12 @@ public final class TelegramBotRunner {
             journal.log("telegram-bot", "skipped a queued message: the bot was stopped or unpaired")
             return
         }
+        let thread = incoming.thread
         guard let ask else {
-            send([CoreL10n.tr("telegramBotRunner.dictator.can.t.take.messages.right.now")], to: target.chatId, api: api)
+            send([CoreL10n.tr("telegramBotRunner.dictator.can.t.take.messages.right.now")], to: target.chatId, thread: thread, api: api)
             return
         }
-        guard beginTurn(asking: nil, active: nil, owner: target, generation: current) else {
+        guard beginTurn(asking: nil, active: nil, thread: thread, owner: target, generation: current) else {
             journal.log("telegram-bot", "skipped a queued message: the bot was stopped or unpaired")
             return
         }
@@ -1084,18 +1192,18 @@ public final class TelegramBotRunner {
         typing.schedule(deadline: .now(), repeating: TelegramBotRunner.typingInterval)
         typing.setEventHandler { [weak self] in
             guard let self, self.isCurrent(owner: target, generation: current) else { return }
-            _ = api.sendTyping(chat: target.chatId)
+            _ = api.sendTyping(chat: target.chatId, thread: thread)
         }
         typing.resume()
         let prepared = prepare(incoming, api: api)
         if !prepared.problems.isEmpty, isCurrent(owner: target, generation: current) {
-            send(TelegramBotReply.split("⚠️ " + prepared.problems.joined(separator: "\n")), to: target.chatId, api: api)
+            send(TelegramBotReply.split("⚠️ " + prepared.problems.joined(separator: "\n")), to: target.chatId, thread: thread, api: api)
         }
-        let stream = TelegramBotReplyStream(api: api, chat: target.chatId, journal: journal, now: now, thinking: true, rich: true, allowed: { [weak self] in
+        let stream = TelegramBotReplyStream(api: api, chat: target.chatId, thread: thread, journal: journal, now: now, thinking: true, rich: true, allowed: { [weak self] in
             self?.isCurrent(owner: target, generation: current) ?? false
         })
         var result: Result<String, HarnessFailure>?
-        if let request = prepared.request, beginTurn(asking: request.chat ?? TelegramBotRunner.chat, active: nil, owner: target, generation: current) {
+        if let request = prepared.request, beginTurn(asking: request.chat ?? TelegramBotRunner.chat, active: nil, thread: thread, owner: target, generation: current) {
             let tick = DispatchSource.makeTimerSource(queue: replies)
             tick.schedule(deadline: .now() + TelegramBotReplyStream.tick, repeating: TelegramBotReplyStream.tick)
             tick.setEventHandler { [weak self] in
@@ -1142,6 +1250,68 @@ public final class TelegramBotRunner {
                 stream.stop(TelegramBotRunner.note(for: failure))
             }
         }
+        if let change = designChange?(prepared.request?.chat ?? TelegramBotRunner.chat) {
+            postDesignCard(change, owner: target, thread: thread, api: api)
+        }
+    }
+
+    private func postDesignCard(_ change: DesignChange, owner target: TelegramBotOwner, thread: Int64?, api: TelegramBotAPI) {
+        let token = TelegramBotConfirm.token()
+        var card = TelegramBotDesignCard(change: change, owner: target, created: now())
+        switch api.sendMessage(chat: target.chatId, formatted: card.body, markup: card.keyboard(token), thread: thread) {
+        case let .success(message):
+            card.message = message
+            condition.lock()
+            let moment = now()
+            designCards = designCards.filter { moment.timeIntervalSince($0.value.created) < TelegramBotDesignCard.lifetime }
+            if designCards.count >= TelegramBotDesignCard.limit, let oldest = designCards.min(by: { $0.value.created < $1.value.created })?.key {
+                designCards.removeValue(forKey: oldest)
+            }
+            designCards[token] = card
+            condition.unlock()
+            journal.log("telegram-bot", "posted the design card for \(change.screen)")
+        case let .failure(error):
+            journal.log("telegram-bot", "couldn't post the design card: \(error.description)")
+        }
+    }
+
+    private func pressDesign(_ button: TelegramBotDesignButton, callback: TelegramBotCallback, api: TelegramBotAPI) {
+        condition.lock()
+        guard let target = owner, callback.from == target.userId else {
+            noteStrangerLocked(callback.from, "a design button press")
+            condition.unlock()
+            api.answerCallbackQuery(callback.id, text: TelegramBotGuest.ownerOnlyAnswer)
+            return
+        }
+        guard callback.chat == target.chatId, let card = designCards[button.token], card.owner == target, card.message != nil, card.message == callback.message, now().timeIntervalSince(card.created) < TelegramBotDesignCard.lifetime, let history = designHistory else {
+            condition.unlock()
+            api.answerCallbackQuery(callback.id, text: TelegramBotRunner.goneAnswer)
+            return
+        }
+        condition.unlock()
+        outbox.async { [weak self] in
+            guard let self else { return }
+            switch history(button.step.action, card.change.screen) {
+            case let .success(result):
+                var changed = card
+                changed.change.update(result)
+                if button.step == .original {
+                    changed.change.version = DesignLane.int(result["version"]) ?? 0
+                }
+                self.condition.lock()
+                if self.designCards[button.token] != nil {
+                    self.designCards[button.token] = changed
+                }
+                self.condition.unlock()
+                api.answerCallbackQuery(callback.id, text: button.step.done)
+                if let message = changed.message {
+                    _ = api.editMessageText(chat: target.chatId, message: message, formatted: changed.body, markup: changed.keyboard(button.token))
+                }
+                self.journal.log("telegram-bot", "the owner pressed \(button.step.action) on the design card for \(card.change.screen)")
+            case let .failure(failure):
+                api.answerCallbackQuery(callback.id, text: String(failure.localizedMessage.prefix(190)), alert: true)
+            }
+        }
     }
 
     func prepare(_ incoming: TelegramBotIncoming, api: TelegramBotAPI) -> (request: TelegramBotRequest?, problems: [String]) {
@@ -1156,11 +1326,14 @@ public final class TelegramBotRunner {
             request.filesFromOthers = true
         } else {
             guard !incoming.isPlainText else {
-                return (TelegramBotRequest(text: incoming.caption), [])
+                var plain = TelegramBotRequest(text: incoming.caption)
+                plain.chat = TelegramBotRunner.ownerChat(incoming.thread)
+                return (plain, [])
             }
             request = TelegramBotRequest(text: material)
             request.own = incoming.caption
         }
+        request.chat = TelegramBotRunner.ownerChat(incoming.thread)
         request.languages = TelegramBotLanguages.candidates(owner: incoming.languages, mac: macLanguages())
         var problems: [String] = []
         var skipped: [String] = []
@@ -1240,11 +1413,11 @@ public final class TelegramBotRunner {
         return message.hasPrefix("⏳") ? message : "⚠️ \(message)"
     }
 
-    private func post(_ steps: [TelegramBotOutgoing.Step], to chat: Int64, api: TelegramBotAPI) {
+    private func post(_ steps: [TelegramBotOutgoing.Step], to chat: Int64, thread: Int64?, api: TelegramBotAPI) {
         for step in steps {
             switch step {
             case let .text(text):
-                send(TelegramBotReplyStream.parts(text), to: chat, api: api)
+                send(TelegramBotReplyStream.parts(text), to: chat, thread: thread, api: api)
             case let .upload(method, form):
                 upload(method, form: form, api: api)
             }
@@ -1263,6 +1436,9 @@ public final class TelegramBotRunner {
             case let .failure(error) where error.retryAfter != nil && attempt < 2:
                 attempt += 1
                 Thread.sleep(forTimeInterval: min(error.retryAfter ?? 1, 30))
+            case let .failure(error) where error.isMissingTopic && TelegramBotOutgoing.outsideTopic(form) != nil:
+                journal.log("telegram-bot", "the topic for \(form.file.name) is gone; sending it to the main chat")
+                form = TelegramBotOutgoing.outsideTopic(form) ?? form
             case let .failure(.refused(code, description)) where method != "sendDocument":
                 journal.log("telegram-bot", "\(method) was refused (\(code): \(TelegramBotRedaction.redact(description))); sending \(form.file.name) as a file")
                 method = "sendDocument"
@@ -1274,15 +1450,15 @@ public final class TelegramBotRunner {
         }
     }
 
-    private func send(_ parts: [String], to chat: Int64, api: TelegramBotAPI) {
-        send(parts.map { TelegramBotFormatted($0) }, to: chat, api: api)
+    private func send(_ parts: [String], to chat: Int64, thread: Int64? = nil, api: TelegramBotAPI) {
+        send(parts.map { TelegramBotFormatted($0) }, to: chat, thread: thread, api: api)
     }
 
-    private func send(_ parts: [TelegramBotFormatted], to chat: Int64, api: TelegramBotAPI) {
+    private func send(_ parts: [TelegramBotFormatted], to chat: Int64, thread: Int64? = nil, api: TelegramBotAPI) {
         for part in parts {
             var attempt = 0
             while true {
-                switch api.sendMessage(chat: chat, formatted: part) {
+                switch api.sendMessage(chat: chat, formatted: part, thread: thread) {
                 case .success:
                     break
                 case let .failure(error) where error.retryAfter != nil && attempt < 2:
@@ -1360,6 +1536,17 @@ extension TelegramBotRunner {
             self.condition.unlock()
             self.notify()
         }
+    }
+
+    static func ownerChat(_ thread: Int64?) -> String? {
+        let key = TelegramBotRunner.topicChat(thread)
+        return key == TelegramBotRunner.chat ? nil : key
+    }
+
+    static func groupRequest(_ command: TelegramBotGroupCommand) -> TelegramBotRequest {
+        var request = TelegramBotRequest(text: command.prompt)
+        request.chat = TelegramBotRunner.groupChat(command.chat, thread: command.thread)
+        return request
     }
 
     static func inlineRequest(_ chosen: TelegramBotChosenResult) -> TelegramBotRequest {
