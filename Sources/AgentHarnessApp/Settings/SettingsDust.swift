@@ -1,7 +1,6 @@
 import AppKit
 import Metal
 import QuartzCore
-import TGUIKit
 
 enum SettingsDustMotion {
     static let start: Float = 0.35
@@ -205,6 +204,12 @@ final class SettingsDustRenderer {
     }
 }
 
+struct SettingsDustSlice {
+    let rect: NSRect
+    let image: CGImage
+    let radius: CGFloat
+}
+
 struct SettingsDustPiece {
     let rect: SIMD4<Float>
     let size: SIMD2<Float>
@@ -291,6 +296,11 @@ enum SettingsDust {
         return now - at < patience
     }
 
+    static func isArmed(now: CFTimeInterval = CACurrentMediaTime()) -> Bool {
+        guard let at = armed else { return false }
+        return now - at < patience
+    }
+
     static func veil(for duration: CFTimeInterval, now: CFTimeInterval = CACurrentMediaTime()) {
         veiled = now + duration
     }
@@ -316,8 +326,8 @@ enum SettingsDust {
             return nil
         }
         let scale = window.backingScaleFactor
-        let covered = isVeiled() || ((window as? Window).map { hasModals($0) } ?? false)
-        let shot = covered ? nil : (window as? Window)?.windowImageShot()
+        let covered = isVeiled() || DictatorModals.hasModals(in: window)
+        let shot = covered ? nil : window.windowImageShot()
         let zoom = shot.map { CGFloat($0.width) / max(1, window.frame.width) } ?? scale
         let space = shot?.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB)
         var parts: [(rect: NSRect, context: CGContext)] = []
@@ -342,6 +352,35 @@ enum SettingsDust {
             }
             parts.append((rect, context))
         }
+        return play(parts, renderer: renderer, content: content, scale: scale, space: space, origin: views.first(where: { $0.window === window }), covered: covered)
+    }
+
+    @discardableResult
+    static func dissolve(_ slices: [SettingsDustSlice], from origin: NSView) -> SettingsDustView? {
+        guard SettingsMotion.enabled, let renderer = SettingsDustRenderer.shared, let window = origin.window, let content = window.contentView, window.isVisible, window.occlusionState.contains(.visible) else {
+            return nil
+        }
+        let scale = window.backingScaleFactor
+        let covered = isVeiled() || DictatorModals.hasModals(in: window)
+        let space = slices.first?.image.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB)
+        let parts = slices.compactMap { slice -> (rect: NSRect, context: CGContext)? in
+            let rect = slice.rect
+            let width = Int((rect.width * scale).rounded())
+            let height = Int((rect.height * scale).rounded())
+            guard rect.width >= 4, rect.height >= 4, width > 0, height > 0, let space, let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue) else { return nil }
+            let whole = CGRect(x: 0, y: 0, width: width, height: height)
+            if slice.radius > 0 {
+                let radius = min(slice.radius * scale, min(whole.width, whole.height) / 2)
+                context.addPath(CGPath(roundedRect: whole, cornerWidth: radius, cornerHeight: radius, transform: nil))
+                context.clip()
+            }
+            context.draw(slice.image, in: whole)
+            return (rect, context)
+        }
+        return play(parts, renderer: renderer, content: content, scale: scale, space: space, origin: origin, covered: covered)
+    }
+
+    private static func play(_ parts: [(rect: NSRect, context: CGContext)], renderer: SettingsDustRenderer, content: NSView, scale: CGFloat, space: CGColorSpace?, origin: NSView?, covered: Bool) -> SettingsDustView? {
         guard !parts.isEmpty else { return nil }
         let reach = SettingsDustMotion.reach
         let bounds = content.convert(content.bounds, to: nil)
@@ -361,7 +400,7 @@ enum SettingsDust {
         }
         guard !pieces.isEmpty else { return nil }
         let view = SettingsDustView(frame: content.convert(area, from: nil), renderer: renderer, pieces: pieces, scale: scale, space: space)
-        var base = views.first(where: { $0.window === window })
+        var base = origin
         while let above = base?.superview, above !== content {
             base = above
         }

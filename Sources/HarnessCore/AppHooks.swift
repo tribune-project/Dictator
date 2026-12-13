@@ -136,14 +136,28 @@ struct AppHookBatch: Codable, Equatable {
         return ((try? JSONSerialization.jsonObject(with: messages)) as? [[String: Any]]) ?? []
     }
 
-    static func encode(_ messages: [[String: Any]]) -> Data {
-        return (try? JSONSerialization.data(withJSONObject: messages.filter { JSONSerialization.isValidJSONObject($0) })) ?? Data("[]".utf8)
+    static func encode(_ messages: [[String: Any]]) -> (data: Data, open: Bool) {
+        let valid = messages.filter { JSONSerialization.isValidJSONObject($0) }
+        guard let data = try? JSONSerialization.data(withJSONObject: valid) else { return (Data("[]".utf8), true) }
+        return (data, valid.count < AppHooks.maximumBatch)
     }
 }
 
 struct AppHookInbox: Codable, Equatable {
     var batches: [AppHookBatch] = []
     var seen: [String: Date] = [:]
+
+    func openBatch(hook: Int, chat: String) -> (index: Int, messages: [[String: Any]])? {
+        for index in batches.indices.reversed() {
+            let batch = batches[index]
+            guard batch.open, batch.hook == hook, batch.chat == chat else { continue }
+            let messages = batch.messageList
+            if messages.count < AppHooks.maximumBatch {
+                return (index, messages)
+            }
+        }
+        return nil
+    }
 }
 
 public final class AppHooks {
@@ -166,6 +180,7 @@ public final class AppHooks {
     private let ids: IdCounter
     private var revision = 0
     private var inbox = AppHookInbox()
+    private var inboxNeedsSave = false
     private var inFlight: Set<String> = []
     private let queue = DispatchQueue(label: "agent-harness.hooks", attributes: .concurrent)
     public let epoch: Int
@@ -227,6 +242,16 @@ public final class AppHooks {
         return items
     }
 
+    func bindLegacyHooks(to account: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        let unowned = items.indices.filter { items[$0].reportTo == nil }
+        guard !unowned.isEmpty else { return }
+        for index in unowned { items[index].reportTo = account }
+        revision += 1
+        saveLocked()
+    }
+
     public var version: Int {
         lock.lock()
         defer { lock.unlock() }
@@ -265,7 +290,7 @@ public final class AppHooks {
             lock.unlock()
             return .failure(HarnessFailure("there are already \(AppHooks.maximum) hooks; remove one first"))
         }
-        let hook = AppHook(id: ids.take(after: items.map(\.id)), event: event, title: title.isEmpty ? String(instructions.prefix(40)) : title, instructions: instructions, agent: agent, chats: chats, paused: false, runs: 0, lastRun: nil, created: now(), reportTo: event.isTransform ? nil : reportTo)
+        let hook = AppHook(id: ids.take(after: items.map(\.id)), event: event, title: title.isEmpty ? String(instructions.prefix(40)) : title, instructions: instructions, agent: agent, chats: chats, paused: false, runs: 0, lastRun: nil, created: now(), reportTo: reportTo)
         items.append(hook)
         revision += 1
         saveLocked()
@@ -417,10 +442,10 @@ public final class AppHooks {
         return receive(event, chat: chat, kind: kind, title: title, messages: messages, delivery: nil).matched
     }
 
-    public func receive(_ event: AppHook.Event, chat: String, kind: String?, title: String, messages: [[String: Any]], delivery: String?) -> (matched: Int, duplicate: Bool) {
+    public func receive(_ event: AppHook.Event, chat: String, kind: String?, title: String, messages: [[String: Any]], delivery: String?, belongs: (AppHook) -> Bool = { _ in true }) -> (matched: Int, duplicate: Bool) {
         let date = now()
         lock.lock()
-        let matched = items.filter { $0.event == event && !$0.event.isTransform && $0.reportTo != nil && $0.applies(to: chat, kind: kind) }
+        let matched = items.filter { belongs($0) && $0.event == event && !$0.event.isTransform && $0.reportTo != nil && $0.applies(to: chat, kind: kind) }
         if let delivery, inbox.seen[delivery] != nil {
             lock.unlock()
             journal.log("hooks", "\(event.rawValue) in \(chat): delivery \(delivery) already received")
@@ -428,25 +453,25 @@ public final class AppHooks {
         }
         var opened: [String] = []
         for hook in matched {
-            var remaining = messages
+            var remaining = messages[...]
             while !remaining.isEmpty {
-                let index: Int
-                if let open = inbox.batches.lastIndex(where: { $0.open && $0.hook == hook.id && $0.chat == chat && $0.messageList.count < AppHooks.maximumBatch }) {
-                    index = open
-                } else {
-                    let batch = AppHookBatch(id: UUID().uuidString, hook: hook.id, chat: chat, title: title, messages: AppHookBatch.encode([]), deliveries: [], open: true, attempts: 0, report: nil, created: date)
-                    inbox.batches.append(batch)
-                    index = inbox.batches.count - 1
-                    opened.append(batch.id)
-                }
-                var list = inbox.batches[index].messageList
+                let open = inbox.openBatch(hook: hook.id, chat: chat)
+                var list = open?.messages ?? []
                 let room = AppHooks.maximumBatch - list.count
                 list.append(contentsOf: remaining.prefix(room))
-                remaining = Array(remaining.dropFirst(room))
-                inbox.batches[index].messages = AppHookBatch.encode(list)
-                inbox.batches[index].title = title
-                if let delivery, !inbox.batches[index].deliveries.contains(delivery) {
-                    inbox.batches[index].deliveries.append(delivery)
+                remaining = remaining.dropFirst(room)
+                let encoded = AppHookBatch.encode(list)
+                if let index = open?.index {
+                    inbox.batches[index].messages = encoded.data
+                    inbox.batches[index].open = encoded.open
+                    inbox.batches[index].title = title
+                    if let delivery, !inbox.batches[index].deliveries.contains(delivery) {
+                        inbox.batches[index].deliveries.append(delivery)
+                    }
+                } else {
+                    let batch = AppHookBatch(id: UUID().uuidString, hook: hook.id, chat: chat, title: title, messages: encoded.data, deliveries: delivery.map { [$0] } ?? [], open: encoded.open, attempts: 0, report: nil, created: date)
+                    inbox.batches.append(batch)
+                    opened.append(batch.id)
                 }
             }
             if let item = items.firstIndex(where: { $0.id == hook.id }) {
@@ -565,7 +590,7 @@ public final class AppHooks {
             return
         }
         inFlight.insert(id)
-        if inbox.batches[index].open {
+        if inbox.batches[index].open || inboxNeedsSave {
             inbox.batches[index].open = false
             saveInboxLocked()
         }
@@ -590,7 +615,7 @@ public final class AppHooks {
         let sessionKey = "hook-\(hook.id)-\(batch.chat)"
         let result: Result<String, HarnessFailure>
         if let agentId = hook.agent, let agent = agents?.find(NSNumber(value: agentId)) {
-            result = run("\(agent.sessionKey)-\(sessionKey)", agent.prompt(prompt, from: "Dictator, running the user's hook,"))
+            result = run("\(agent.sessionKey)-\(sessionKey)", agent.prompt(prompt, from: "Dictator, running the user's hook,", chat: hook.reportTo))
         } else {
             result = run(sessionKey, prompt)
         }
@@ -837,7 +862,12 @@ public final class AppHooks {
         guard let inboxURL else { return }
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
-        try? encoder.encode(inbox).write(to: inboxURL, options: .atomic)
+        do {
+            try encoder.encode(inbox).write(to: inboxURL, options: .atomic)
+            inboxNeedsSave = false
+        } catch {
+            inboxNeedsSave = true
+        }
     }
 
     private func saveLocked() {

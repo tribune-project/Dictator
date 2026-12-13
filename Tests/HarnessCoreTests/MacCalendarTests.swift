@@ -14,6 +14,7 @@ final class MacCalendarTests: XCTestCase {
         ]
         var records: [MacCalendarEvent] = []
         var writes: [EKSpan] = []
+        var schedules: [EventKitSchedule] = []
 
         func requestFullAccess(_ completion: @escaping (Error?) -> Void) {
             requests += 1
@@ -35,7 +36,8 @@ final class MacCalendarTests: XCTestCase {
             return match
         }
 
-        func save(_ value: MacCalendarEvent, replacing: MacCalendarEvent?, span: EKSpan) throws -> MacCalendarEvent {
+        func save(_ value: MacCalendarEvent, replacing: MacCalendarEvent?, span: EKSpan, schedule: EventKitSchedule) throws -> MacCalendarEvent {
+            schedules.append(schedule)
             var value = value
             value.id = replacing?.id ?? UUID().uuidString
             records.removeAll { $0.id == value.id }
@@ -101,6 +103,9 @@ final class MacCalendarTests: XCTestCase {
         let tools = try XCTUnwrap(server["tools"] as? [[String: Any]])
         XCTAssertEqual(tools.compactMap { $0["name"] as? String }, ToolCatalog.calendarTools.compactMap { $0["name"] as? String })
         for (native, google) in zip(tools, ToolCatalog.calendarTools) {
+            let name = try XCTUnwrap(native["name"] as? String)
+            let read = ["calendar_list_calendars", "calendar_list_events", "calendar_find_free_time"].contains(name)
+            XCTAssertEqual(native["annotations"] as? [String: Bool], ["readOnlyHint": read, "destructiveHint": name == "calendar_delete_event"])
             XCTAssertEqual(native["inputSchema"] as? NSDictionary, google["inputSchema"] as? NSDictionary)
         }
         XCTAssertEqual(tools.filter { $0["rule"] as? String == "confirm" }.count, 3)
@@ -208,6 +213,36 @@ final class MacCalendarTests: XCTestCase {
         }
     }
 
+    func testOnePageKeepsEachEventTimeZoneAndAllDayDates() throws {
+        func timed(_ id: String, _ zone: String?) throws -> MacCalendarEvent {
+            var event = try record(id, "work", "2026-03-08T06:30:00Z", "2026-03-08T07:30:00Z")
+            event.time = CalendarEventTime(range: event.time.range, allDay: false, zone: zone.flatMap(TimeZone.init(identifier:)))
+            return event
+        }
+        store.records = try [
+            timed("a", "America/New_York"),
+            timed("b", "Asia/Tokyo"),
+            timed("c", nil),
+            timed("d", "America/New_York"),
+            record("e", "work", "2026-03-10", "2026-03-12")
+        ]
+        let arguments = ToolArguments(["start": "2026-03-07T00:00:00Z", "end": "2026-03-13T00:00:00Z"])
+        let page = try XCTUnwrap(native.call("calendar_list_events", arguments).body["result"] as? [String: Any])
+        let rows = try XCTUnwrap(page["items"] as? [[String: Any]])
+        XCTAssertEqual(rows.compactMap { $0["id"] as? String }, ["a", "b", "c", "d", "e"])
+        let starts = try rows.map { try XCTUnwrap($0["start"] as? [String: String]) }
+        let ends = try rows.map { try XCTUnwrap($0["end"] as? [String: String]) }
+        guard starts.count == 5, ends.count == 5 else { return XCTFail("Expected five events") }
+        XCTAssertEqual(starts[0], ["dateTime": "2026-03-08T01:30:00.000-05:00", "timeZone": "America/New_York"])
+        XCTAssertEqual(ends[0], ["dateTime": "2026-03-08T03:30:00.000-04:00", "timeZone": "America/New_York"])
+        XCTAssertEqual(starts[1], ["dateTime": "2026-03-08T15:30:00.000+09:00", "timeZone": "Asia/Tokyo"])
+        XCTAssertNil(starts[2]["timeZone"])
+        XCTAssertEqual(starts[3], starts[0])
+        XCTAssertEqual(ends[3], ends[0])
+        XCTAssertEqual(starts[4], ["date": "2026-03-10"])
+        XCTAssertEqual(ends[4], ["date": "2026-03-12"])
+    }
+
     func testTimedCreateListAndRescheduleWithNamedTimeZone() throws {
         let times = ["start": "2026-12-03T09:00:00-05:00", "end": "2026-12-03T10:00:00-05:00"]
         let created = try result("calendar_create_event", times.merging(["title": "Design", "location": "Studio", "time_zone": "America/New_York"]) { _, new in new })
@@ -294,6 +329,35 @@ final class MacCalendarTests: XCTestCase {
         let unavailable = fields.merging(["calendar_ids": ["unknown", "work"]]) { _, new in new }
         XCTAssertEqual(try call("calendar_find_free_time", unavailable)["ok"] as? Bool, false)
         XCTAssertTrue(prompts.isEmpty)
+    }
+
+    func testSearchAcrossAllCalendarsAndBoundedDescriptions() throws {
+        var first = try record("a", "work", "2027-03-14", "2027-03-15")
+        first.notes = String(repeating: "x", count: 10000) + " Workshop"
+        var second = try record("b", "home", "2027-03-14", "2027-03-15")
+        second.location = "Workshop"
+        store.records = [first, second, try record("c", "home", "2027-03-14", "2027-03-15")]
+        let query: [String: Any] = ["start": "2027-03-13T00:00:00Z", "end": "2027-03-16T00:00:00Z", "text": "workshop"]
+        let rows = try XCTUnwrap(result("calendar_list_events", query)["items"] as? [[String: Any]])
+        XCTAssertEqual(rows.compactMap { $0["id"] as? String }, ["a", "b"])
+        XCTAssertEqual((rows[0]["description"] as? String)?.utf8.count, 4096)
+        let single = try result("calendar_list_events", query.merging(["calendar_id": "home"]) { _, new in new })
+        XCTAssertEqual((single["items"] as? [[String: Any]])?.count, 1)
+        XCTAssertEqual(try call("calendar_list_events", query.merging(["text": 5]) { _, new in new })["ok"] as? Bool, false)
+        XCTAssertTrue(prompts.isEmpty)
+    }
+
+    func testScheduleOnlyChangesArePreviewedValidatedAndCanBeCleared() throws {
+        let fields: [String: Any] = ["title": "Meeting", "start": "2027-03-14", "end": "2027-03-15", "alarms": [["minutes_before": 15]], "recurrence": ["frequency": "monthly", "interval": 2, "count": 4]]
+        let id = try XCTUnwrap(result("calendar_create_event", fields)["id"] as? String)
+        XCTAssertEqual(store.schedules.first?.alarms, [.minutesBefore(15)])
+        XCTAssertEqual(store.schedules.first?.recurrence?.first?.frequency, .monthly)
+        XCTAssertTrue(prompts[0].text.contains("monthly"))
+        XCTAssertEqual(try call("calendar_update_event", ["event_id": id, "recurrence": ["frequency": "yearly", "until": "bad"]])["ok"] as? Bool, false)
+        _ = try result("calendar_update_event", ["event_id": id, "alarms": [], "recurrence": ["frequency": "none"]])
+        XCTAssertEqual(store.schedules.last?.recurrence, [])
+        XCTAssertEqual(store.schedules.last?.alarms, [])
+        XCTAssertEqual(prompts.count, 2)
     }
 
     func testDefaultBackendPreferenceAndFallbackUseTheSameServer() throws {

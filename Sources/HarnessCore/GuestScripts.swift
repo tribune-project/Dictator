@@ -10,6 +10,50 @@ public enum GuestScripts {
     public static let imageVersion = 2
     static let firstPackages = ["socat", "curl", "git", "ca-certificates", "libatomic1", "nftables", "xz-utils", "unzip"]
     static let laterPackages = ["build-essential"]
+    static let gatewayEnvironment = [
+        "Environment=HOME=/home/hermes",
+        "Environment=PATH=/home/hermes/.local/bin:/home/hermes/.opencode/bin:/usr/local/bin:/usr/bin:/bin",
+        "Environment=OPENCODE_DISABLE_AUTOUPDATE=1",
+        "Environment=OPENCODE_DISABLE_MODELS_FETCH=1"
+    ]
+
+    static let bootstrapLauncher = """
+    #!/bin/bash
+    set -euo pipefail
+    script=$(mktemp)
+    trap 'rm -f "$script"' EXIT
+    for attempt in $(seq 1 60); do
+      curl -fsS --max-time 2 \(guestProxyURL)/harness/ping >/dev/null 2>&1 && break
+      sleep 1
+    done
+    curl -fsS \(guestProxyURL)/harness/bootstrap.sh -o "$script"
+    bash "$script"
+    """
+
+    static let goldenBootstrapLauncher = """
+    #!/bin/bash
+    set -euo pipefail
+    for attempt in $(seq 1 60); do
+      curl -fsS --max-time 2 \(guestProxyURL)/harness/ping >/dev/null 2>&1 && break
+      sleep 1
+    done
+    curl -fsS \(guestProxyURL)/harness/bootstrap.sh -o /tmp/harness-bootstrap.sh
+    bash /tmp/harness-bootstrap.sh
+    """
+
+    static let nonDumpablePython = #"""
+import sys
+
+if sys.platform.startswith("linux"):
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.prctl(4, 0, 0, 0, 0) != 0:
+            raise OSError(ctypes.get_errno(), "prctl(PR_SET_DUMPABLE) failed")
+    except Exception as error:
+        print("couldn't disable process dumps: %s" % error, file=sys.stderr)
+"""#
 
     public static func shellQuote(_ value: String) -> String {
         return "'" + value.replacingOccurrences(of: "'", with: "'\"'\"'") + "'"
@@ -25,7 +69,11 @@ public enum GuestScripts {
 
     public static func userData(config: HarnessConfig, hermes: HermesRelease? = nil, golden: Bool = false) -> String {
         let installArgs = HermesInstaller.arguments(channel: config.hermesChannel, release: hermes)
+        let installerFolder = golden ? "" : "installer=$(mktemp -d)\n      chmod 755 \"$installer\"\n      "
+        let installerFile = golden ? "/tmp/hermes-install.sh" : "\"$installer/hermes-install.sh\""
+        let installerCommand = golden ? "'bash /tmp/hermes-install.sh \(installArgs)'" : "\"bash $installer/hermes-install.sh \(installArgs)\""
         let installerURL = HermesInstaller.scriptURL(hermes)
+        let launcher = golden ? goldenBootstrapLauncher : bootstrapLauncher
         return """
         #cloud-config
         hostname: hermes-vm
@@ -82,10 +130,7 @@ public enum GuestScripts {
               [Service]
               User=hermes
               WorkingDirectory=/home/hermes
-              Environment=HOME=/home/hermes
-              Environment=PATH=/home/hermes/.local/bin:/home/hermes/.opencode/bin:/usr/local/bin:/usr/bin:/bin
-              Environment=OPENCODE_DISABLE_AUTOUPDATE=1
-              Environment=OPENCODE_DISABLE_MODELS_FETCH=1
+              \(gatewayEnvironment.joined(separator: "\n      "))
               ExecStartPre=/usr/local/bin/harness-bootstrap
               TimeoutStartSec=300
               ExecStart=/home/hermes/.local/bin/hermes gateway run --replace
@@ -145,14 +190,7 @@ public enum GuestScripts {
           - path: /usr/local/bin/harness-bootstrap
             permissions: '0755'
             content: |
-              #!/bin/bash
-              set -euo pipefail
-              for attempt in $(seq 1 60); do
-                curl -fsS --max-time 2 \(guestProxyURL)/harness/ping >/dev/null 2>&1 && break
-                sleep 1
-              done
-              curl -fsS \(guestProxyURL)/harness/bootstrap.sh -o /tmp/harness-bootstrap.sh
-              bash /tmp/harness-bootstrap.sh
+              \(launcher.replacingOccurrences(of: "\n", with: "\n      "))
           - path: /usr/local/bin/harness-provision
             permissions: '0755'
             content: |
@@ -217,19 +255,19 @@ public enum GuestScripts {
               update-grub >/var/log/harness-grub.log 2>&1 || report "provision: update-grub failed, console stays default"
               systemctl mask systemd-networkd-wait-online.service >/dev/null 2>&1 || true
               report "provision: installing the agent (\(hermes?.tag ?? config.hermesChannel))"
-              curl -fsSL --connect-timeout 20 --max-time 180 --retry 3 --retry-delay 5 \(installerURL) -o /tmp/hermes-install.sh 2>/var/log/hermes-download.log
+              \(installerFolder)curl -fsSL --connect-timeout 20 --max-time 180 --retry 3 --retry-delay 5 \(installerURL) -o \(installerFile) 2>/var/log/hermes-download.log
               code=$?
               if [ "$code" != 0 ]; then
                 netfail "$code" raw.githubusercontent.com
                 fail /var/log/hermes-download.log "couldn't download the agent installer from raw.githubusercontent.com ($(tail -n 1 /var/log/hermes-download.log)). The VM reaches the internet through this Mac: if GitHub is blocked on this network, turn on a VPN that covers the whole Mac, not just the browser, and set up the VM again"
               fi
               \(golden ? GoldenBuilder.shallowCheckout : "")
-              chmod 644 /tmp/hermes-install.sh
+              chmod 644 \(installerFile)
               : > /var/log/hermes-install.log
               ( tail -n +1 -F /var/log/hermes-install.log 2>/dev/null | grep --line-buffered -E '^(→|✓) ' | while IFS= read -r line; do report "provision: agent: ${line#* }"; done ) &
               watcher=$!
               for attempt in 1 2 3; do
-                su - hermes -c 'bash /tmp/hermes-install.sh \(installArgs)' >>/var/log/hermes-install.log 2>&1 && break
+                su - hermes -c \(installerCommand) >>/var/log/hermes-install.log 2>&1 && break
                 [ "$attempt" = 3 ] && { pkill -P "$watcher"; reach github.com; reach pypi.org; reach files.pythonhosted.org; fail /var/log/hermes-install.log "hermes install"; }
                 report "provision: agent: the installer failed, trying again ($((attempt + 1)) of 3)"
                 waitlater
@@ -309,7 +347,6 @@ public enum GuestScripts {
     static let parallelAgents = 3
     static let skillNudgeInterval = 40
     static let requiredToolsets = ["vision", "delegation", "code_execution"]
-    static let compressionThreshold = "0.25"
     static let toolListingTokens = 12000
     static let deferredTools = [
         "vision_analyze", "image_generate", "text_to_speech", "web_extract", "execute_code", "delegate_task", "patch",
@@ -328,8 +365,19 @@ public enum GuestScripts {
     }
 
     static func contextLength(_ config: HarnessConfig) -> Int {
-        return config.provider == "chatgpt" ? 272_000 : 200_000
+        if LLMProviders.isCustomId(config.provider) {
+            if let length = config.customEndpoint(config.provider)?.contextLength, length > 0 { return length }
+        }
+        return config.provider == "chatgpt" ? 272_000 : unknownContextLength
     }
+
+    static let unknownContextLength = 200_000
+
+    static func compressionThresholdTokens(contextLength: Int) -> Int? {
+        guard (1...131_072).contains(contextLength) else { return nil }
+        return max(1, contextLength * 15 / 100)
+    }
+
     static let toolListingPercent = 10
 
     static func toolsets(_ config: HarnessConfig) -> [String] {
@@ -366,14 +414,22 @@ public enum GuestScripts {
     static let configuredStamp = "$HOME/.harness/configured"
 
     public static func bootstrap(config: HarnessConfig, agentAPIKey: String) -> String {
+        return bootstrap(config: config, agentAPIKey: agentAPIKey, runtime: false)
+    }
+
+    static func bootstrap(config: HarnessConfig, agentAPIKey: String, runtime: Bool) -> String {
+        let context = GuestScripts.contextLength(config)
         let toolsets = GuestScripts.toolsets(config).joined(separator: ", ")
-        var mcp: [String] = ToolCatalog.services.flatMap { service -> [String] in [
-            "hermes config set mcp_servers.\(service.id).command /usr/bin/python3",
-            "hermes config set mcp_servers.\(service.id).args \(shellQuote("[" + (["/home/hermes/.harness/harness_mcp.py", service.id] + service.serverArguments).map { "\"\($0)\"" }.joined(separator: ", ") + "]"))",
-            "hermes config set mcp_servers.\(service.id).timeout \(service.timeout)",
-            "hermes config set mcp_servers.\(service.id).supports_parallel_tool_calls \(service.runsInParallel)"
-        ] }
-        mcp.append(contentsOf: vmServerLines(config))
+        let mcp = ToolCatalog.services.flatMap { service -> [String] in
+            let arguments = ["/home/hermes/.harness/harness_mcp.py", service.id] + service.serverArguments
+            let args = "hermes config set mcp_servers.\(service.id).args \(shellQuote("[" + arguments.map { "\"\($0)\"" }.joined(separator: ", ") + "]"))"
+            return [
+                "hermes config set mcp_servers.\(service.id).command /usr/bin/python3",
+                runtime ? "if [ ! -r \(GuestAgentAccess.mcpConfigPath) ]; then \(args); fi" : args,
+                "hermes config set mcp_servers.\(service.id).timeout \(service.timeout)",
+                "hermes config set mcp_servers.\(service.id).supports_parallel_tool_calls \(service.runsInParallel)"
+            ]
+        } + vmServerLines(config)
         var lines: [String] = [
             "#!/bin/bash",
             "set -euo pipefail",
@@ -394,10 +450,10 @@ public enum GuestScripts {
             "hermes config set auxiliary.compression.base_url \(shellQuote(guestProxyURL + "/llm/v1"))",
             "hermes config set auxiliary.compression.api_key \(placeholderSecret)",
             "hermes config set auxiliary.compression.model \(shellQuote(config.model))",
-            "hermes config set model.context_length \(GuestScripts.contextLength(config))",
-            "hermes config set auxiliary.compression.context_length \(GuestScripts.contextLength(config))",
+            "hermes config set model.context_length \(context)",
+            "hermes config set auxiliary.compression.context_length \(context)",
             "hermes config set compression.enabled true",
-            "hermes config set compression.threshold \(GuestScripts.compressionThreshold)",
+            "hermes config set compression.threshold 0.25",
             "hermes config set tools.tool_search.listing_max_tokens \(GuestScripts.toolListingTokens)",
             "hermes config set tools.tool_search.defer \(shellQuote("[" + deferredTools.joined(separator: ", ") + "]"))",
             "hermes config set tools.tool_search.threshold_pct \(GuestScripts.toolListingPercent)",
@@ -405,7 +461,14 @@ public enum GuestScripts {
             "hermes config set platform_toolsets.api_server \"[\(toolsets)$extra]\" || hermes config set platform_toolsets.api_server \(shellQuote("[" + toolsets + "]"))",
             "hermes config set delegation.max_concurrent_children \(GuestScripts.parallelAgents) || true",
         ]
-        if OpenCodeGo.matches(URL(string: config.llmBaseURL)) {
+        let thresholdCap = compressionThresholdTokens(contextLength: context)
+        if runtime || thresholdCap != nil, let index = lines.firstIndex(of: "hermes config set compression.threshold 0.25") {
+            lines.insert("hermes config set compression.threshold_tokens \(thresholdCap.map(String.init) ?? "null")", at: index + 1)
+        }
+        if runtime {
+            lines.insert("if grep -q '/hermes-gateway.service' /proc/self/cgroup 2>/dev/null && [ ! -r \(GuestAgentAccess.gatewayUnitPath) ]; then echo \"gateway: host-only agent API access hasn't been installed\" | /usr/local/bin/harness-log; exit 1; fi", at: 2)
+        }
+        if config.provider == "chatgpt" || OpenCodeGo.matches(URL(string: config.llmBaseURL)) {
             lines.append("hermes config set providers.dictator.base_url \(shellQuote(guestProxyURL + "/llm/v1"))")
             lines.append("hermes config set providers.dictator.session_affinity_header \(OpenCodeGo.sessionHeader)")
         }
@@ -414,7 +477,7 @@ public enum GuestScripts {
             "hermes config set platforms.api_server.extra.model_routes.\(lane.route).provider custom || true",
             "hermes config set platforms.api_server.extra.model_routes.\(lane.route).base_url \(shellQuote(guestProxyURL + "/llm/v1")) || true",
             "hermes config unset platforms.api_server.extra.model_routes.\(lane.route).api_key || true",
-            "hermes config set model_overrides.custom.\(lane.route).context_window \(GuestScripts.contextLength(config)) || true"
+            "hermes config set model_overrides.custom.\(lane.route).context_window \(context) || true"
         ] }
         lines.append(contentsOf: routes)
         lines.append(contentsOf: [
@@ -435,11 +498,12 @@ public enum GuestScripts {
             "fetch harness_mcp.py \"$HOME/.harness/harness_mcp.py\"",
         ])
         lines.append(contentsOf: GuestSkills.bootstrapLines)
+        let legacyWidgetStartup = "if [ -f \"$HOME/.harness/harness_widgets.py.new\" ] && cmp -s \"$HOME/.harness/harness_widgets.py.new\" \"$HOME/.harness/harness_widgets.py\" && pgrep -u \"$(id -u)\" -f harness_widgets.py >/dev/null; then rm -f \"$HOME/.harness/harness_widgets.py.new\"; else [ -f \"$HOME/.harness/harness_widgets.py.new\" ] && mv -f \"$HOME/.harness/harness_widgets.py.new\" \"$HOME/.harness/harness_widgets.py\"; pkill -u \"$(id -u)\" -f harness_widgets.py || true; setsid python3 \"$HOME/.harness/harness_widgets.py\" </dev/null >>\"$HOME/.harness/widgets.log\" 2>&1 & fi"
         lines.append(contentsOf: [
             "fetch SOUL.md \"$HOME/.hermes/SOUL.md\"",
             "fetch ASSISTANT.md \"$HOME/.harness/ASSISTANT.md\"",
             "if [ -f \(HarnessPlugins.desktopMarker) ]; then fetch DESKTOP.md \"$HOME/.harness/DESKTOP.md\" && echo 'Desktop installed: read ~/.harness/DESKTOP.md for desktop tasks.' >> \"$HOME/.hermes/SOUL.md\" || true; fi",
-            "for marker in \(HarnessPlugins.addonMarkers)/*; do [ -f \"$marker\" ] || continue; addon=${marker##*/}; fetch \"addon-$addon.md\" \"$HOME/.harness/addon-$addon.md\" && echo \"Installed $addon: read ~/.harness/addon-$addon.md for this feature.\" >> \"$HOME/.hermes/SOUL.md\" || true; done",
+            runtime ? "for marker in \(HarnessPlugins.addonMarkers)/*; do [ -f \"$marker\" ] || continue; addon=${marker##*/}; fetch \"addon-$addon.md\" \"$HOME/.harness/addon-$addon.md\" && { echo; echo \"Installed add-on $addon (ready to use now; the same text is in ~/.harness/addon-$addon.md):\"; cat \"$HOME/.harness/addon-$addon.md\"; } >> \"$HOME/.hermes/SOUL.md\" || true; done" : "for marker in \(HarnessPlugins.addonMarkers)/*; do [ -f \"$marker\" ] || continue; addon=${marker##*/}; fetch \"addon-$addon.md\" \"$HOME/.harness/addon-$addon.md\" && echo \"Installed $addon: read ~/.harness/addon-$addon.md for this feature.\" >> \"$HOME/.hermes/SOUL.md\" || true; done",
             "fetch WIDGETS.md \"$HOME/.harness/WIDGETS.md\"",
             "fetch \(GuestMiniApps.fileName) \"$HOME/.harness/\(GuestMiniApps.fileName)\"",
             "fetch \(GuestAddons.fileName) \"$HOME/.harness/\(GuestAddons.fileName)\"",
@@ -448,12 +512,15 @@ public enum GuestScripts {
             "rm -rf \"$HOME/.harness/widget-docs\" \"$HOME/.harness/WIDGETS-HTML.md\" \"$HOME/.harness/LOOM-LANGUAGE.md\"",
             "for name in $(curl -fsS --max-time 10 \(guestProxyURL)/harness/widgets/names || true); do curl -fsS --max-time 30 \(guestProxyURL)/harness/widgets/bundle/\"$name\" | tar -xzf - -C \"$HOME/widgets\" || true; done",
             "[ -e \"$HOME/.local/bin/python\" ] || ln -s \"$(command -v python3)\" \"$HOME/.local/bin/python\" 2>/dev/null || true",
-            "if [ -f \"$HOME/.harness/harness_widgets.py.new\" ] && cmp -s \"$HOME/.harness/harness_widgets.py.new\" \"$HOME/.harness/harness_widgets.py\" && pgrep -u \"$(id -u)\" -f harness_widgets.py >/dev/null; then rm -f \"$HOME/.harness/harness_widgets.py.new\"; else [ -f \"$HOME/.harness/harness_widgets.py.new\" ] && mv -f \"$HOME/.harness/harness_widgets.py.new\" \"$HOME/.harness/harness_widgets.py\"; pkill -u \"$(id -u)\" -f harness_widgets.py || true; setsid python3 \"$HOME/.harness/harness_widgets.py\" </dev/null >>\"$HOME/.harness/widgets.log\" 2>&1 & fi",
+            runtime ? "if [ -f \(GuestAgentAccess.widgetUnitPath) ]; then rm -f \"$HOME/.harness/harness_widgets.py.new\"; else \(legacyWidgetStartup); fi" : legacyWidgetStartup,
             "fetch opencode.json \"$HOME/.config/opencode/opencode.json\"",
             "fetch PLUGINS.md \"$HOME/.harness/PLUGINS.md\""
         ])
-        lines.append(contentsOf: GuestWebPlugin.bootstrapLines(config: config))
+        lines.append(contentsOf: GuestWebPlugin.bootstrapLines(config: config, runtime: runtime))
         lines.append(contentsOf: mcp)
+        if runtime {
+            lines.append("if [ -r \(GuestAgentAccess.mcpConfigPath) ]; then . \(GuestAgentAccess.mcpConfigPath); fi")
+        }
         lines.append(contentsOf: [
             "(umask 077; curl -fsS --max-time 10 \(guestProxyURL)/harness/secrets.env -o \"$HOME/.harness/secrets.env\") || true",
             "{ confighash; cat \"$applied.next\"; } > \"$applied\"",

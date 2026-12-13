@@ -36,6 +36,22 @@ final class DictationAudioTests: XCTestCase {
         XCTAssertEqual(clip.stats.samples, 11_200)
     }
 
+    func testOnlyLoudnessIncludesTheLastPartialWindow() throws {
+        let window = DictationLevels.windowSamples
+        var samples = [Float](repeating: 0, count: 3 * window)
+        samples += tone(0.1, window)
+        samples += [-0.5, 0.5]
+        samples += tone(1, window)
+        let clip = DictationClip(id: 1, start: 0, samples: samples, tailSamples: window)
+        let stats = clip.stats
+        XCTAssertEqual(stats.samples, samples.count)
+        XCTAssertEqual(stats.loudestDBFS, -6.0206, accuracy: 0.0001)
+        XCTAssertEqual(try XCTUnwrap(stats.voicedSeconds), 0.03, accuracy: 0.0001)
+
+        let tailOnly = DictationClip(id: 2, start: 0, samples: samples, tailSamples: samples.count)
+        XCTAssertEqual(tailOnly.stats, DictationClipStats(samples: samples.count, loudestDBFS: -120, voicedSeconds: 0))
+    }
+
     func testTheMeterSplitsTenMillisecondBlocksAndGoesStale() {
         let blocks = DictationLevels.blocks([Float](repeating: 0.5, count: 1_600) + [Float](repeating: 0, count: 80))
         XCTAssertEqual(blocks.count, 11)
@@ -66,6 +82,32 @@ final class DictationAudioTests: XCTestCase {
         let early = young.samples(from: base + 50 * ms - 450 * ms)
         XCTAssertEqual(early.start, base)
         XCTAssertEqual(early.samples.count, 1_600)
+    }
+
+    func testRingWrapsAfterSkippingOverlapAndKeepsTheOldWindow() {
+        let start = DictationClock.second
+        let tick = DictationAudioFormat.nanoseconds(samples: 1)
+        var ring = DictationAudioRing(capacity: 4)
+        let initial: [Float] = [0, Float(bitPattern: 0x7fc00001), -0.0]
+        ring.append(initial, at: start)
+        let previous = ring
+        ring.append([1, .infinity, -.infinity], at: start + 2 * tick)
+
+        let expected: [Float] = [initial[1], -0.0, .infinity, -.infinity]
+        XCTAssertEqual(ring.startTime, start + tick)
+        XCTAssertEqual(ring.samples(from: start).samples.map(\.bitPattern), expected.map(\.bitPattern))
+        XCTAssertEqual(previous.samples(from: start).samples.map(\.bitPattern), initial.map(\.bitPattern))
+    }
+
+    func testRingKeepsOnlyTheEndOfAnOversizedBlock() {
+        let start = DictationClock.second
+        let tick = DictationAudioFormat.nanoseconds(samples: 1)
+        var ring = DictationAudioRing(capacity: 3)
+        ring.append([1, 2], at: start)
+        ring.append([3, 4, 5, 6, 7], at: start + 2 * tick)
+        ring.append([8], at: start + 7 * tick)
+        XCTAssertEqual(ring.startTime, start + 5 * tick)
+        XCTAssertEqual(ring.samples(from: start).samples, [6, 7, 8])
     }
 
     func testMeterUsesTheLastAlignedBlockAndKeepsItsReadingOnEmptyInput() throws {
@@ -163,6 +205,21 @@ final class DictationAudioTests: XCTestCase {
         XCTAssertTrue(recorder.activeIDs.isEmpty)
     }
 
+    func testFinishingInsideABufferKeepsTheOriginalSnapshot() {
+        var recorder = DictationClipRecorder()
+        let start = DictationClock.second
+        let frame = DictationAudioFormat.nanoseconds(samples: 1)
+        let input: [Float] = [0.25, 0.5, -0.5, 0.75, -0.25]
+        _ = recorder.begin(1, from: start)
+        _ = recorder.ingest(input, at: start)
+        let snapshot = recorder.samples(1)
+
+        let event = recorder.finish(1, releasedAt: start + 2 * frame, through: start + 3 * frame, deadline: start + ms)
+        XCTAssertEqual(event, .finished(DictationClip(id: 1, start: start, samples: [0.25, 0.5, -0.5], tailSamples: 1)))
+        XCTAssertEqual(snapshot, input)
+        XCTAssertTrue(recorder.activeIDs.isEmpty)
+    }
+
     func testAColdClipStartsAtTheFirstBuffer() {
         var recorder = DictationClipRecorder()
         let first = 5 * DictationClock.second
@@ -245,6 +302,22 @@ final class DictationAudioTests: XCTestCase {
         XCTAssertEqual(u32(40), 8)
         XCTAssertEqual(Int16(bitPattern: u16(46)), 32767)
         XCTAssertEqual(Int16(bitPattern: u16(48)), -32767)
+    }
+
+    func testWAVClipsAndRoundsSignedSamplesInLittleEndianOrder() {
+        let data = DictationClip.wav([-2, -0.5, 0, 0.5, 2])
+        XCTAssertEqual(Array(data.dropFirst(44)), [
+            0x01, 0x80, 0x00, 0xc0, 0x00, 0x00, 0x00, 0x40, 0xff, 0x7f
+        ])
+        XCTAssertEqual(DictationClip.wav([]).count, 44)
+    }
+
+    func testWAVKeepsSamplesAcrossBlocksWithoutPaddingTheLastBlock() {
+        var samples = [Float](repeating: 0, count: 32_767)
+        samples += [1, -1, 0.5]
+        let data = DictationClip.wav(samples)
+        XCTAssertEqual(data.count, 44 + 2 * samples.count)
+        XCTAssertEqual(Array(data.suffix(6)), [0xff, 0x7f, 0x01, 0x80, 0x00, 0x40])
     }
 
     func testBluetoothIsAvoidedForTheBuiltInMicUnlessTheLidIsClosed() {

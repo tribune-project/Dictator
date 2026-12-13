@@ -40,7 +40,7 @@ public enum TelegramCatalog {
             urls.append(executable.deletingLastPathComponent().appendingPathComponent(fileName))
         }
         let source = URL(fileURLWithPath: #filePath)
-        urls.append(source.deletingLastPathComponent().appendingPathComponent("../../../../packages/LocalAgent/Sources/LocalAgent/Resources/\(fileName)").standardizedFileURL)
+        urls.append(source.deletingLastPathComponent().appendingPathComponent("../../Packages/LocalAgent/Sources/LocalAgent/Resources/\(fileName)").standardizedFileURL)
         urls.append(source.deletingLastPathComponent().appendingPathComponent("../../Resources/\(fileName)").standardizedFileURL)
         return urls
     }
@@ -54,11 +54,11 @@ public enum TelegramCatalog {
         return ["tools": []]
     }()
 
-    private static let developerOnlyTools: Set<String> = ["loom_write_components", "loom_demo"]
+    private static let developerOnlyTools: Set<String> = ["loom_demo"]
 
     public static let tools: [Tool] = {
         let shared = object["shared"] as? [String: Any] ?? [:]
-        return (object["tools"] as? [[String: Any]] ?? []).compactMap { tool in
+        return DesignTools.withFallbacks(object["tools"] as? [[String: Any]] ?? []).compactMap { tool in
             guard let name = tool["name"] as? String, !developerOnlyTools.contains(name), let rule = tool["rule"] as? String else {
                 return nil
             }
@@ -87,7 +87,9 @@ public enum TelegramCatalog {
         return Dictionary(uniqueKeysWithValues: tools.map { ($0.name, $0.rule) })
     }
 
-    public static let mcpTools = tools.map { ToolCatalog.tool($0.name, $0.description, $0.parameters, required: $0.required) }
+    public static let mcpTools = tools.map { tool in
+        ToolCatalog.tool(tool.name, tool.description, tool.parameters, required: tool.required)
+    }
 
     public static func tool(_ name: String) -> Tool? {
         return tools.first { $0.name == name }

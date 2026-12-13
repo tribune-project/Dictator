@@ -23,6 +23,62 @@ final class MemoryIndexTests: XCTestCase {
         }
     }
 
+    func testRepeatedAndCachedTextsDoNotUseTheMissingVectorBudget() throws {
+        var requested: [String] = []
+        let embedder = Embedder(model: "fixture") { texts in
+            requested.append(contentsOf: texts)
+            return .success(texts.map { _ in [1] })
+        }
+        let index = MemoryIndex(url: nil, journal: Journal(url: nil), embedder: embedder)
+        XCTAssertEqual(index.similarities("cached", to: ["cached"]), [1])
+        requested.removeAll()
+
+        let documents = (0 ..< MemoryIndex.maxPerSearch).map { "row \($0)" }
+        let texts = Array(repeating: documents[0], count: 2100) + documents + ["cached"]
+        let scores = try XCTUnwrap(index.similarities("query", to: texts))
+        XCTAssertEqual(requested, ["query"] + documents.dropLast())
+        XCTAssertEqual(scores.count, texts.count)
+        XCTAssertTrue(scores.dropLast(2).allSatisfy { $0 == 1 })
+        XCTAssertEqual(Array(scores.suffix(2)), [0, 1])
+    }
+
+    func testRankingCountsEachKeywordOnceAndOnlyExtendsLongerWords() {
+        let memory = UserMemory(url: nil, journal: Journal(url: nil))
+        let texts = ["3330", "333 333", "44440", "555550", "6666660", "333, 4444, 55555, 666666", "4444 44440"]
+        let dates = texts.indices.map { Date(timeIntervalSince1970: Double($0)) }
+        let hits = memory.rank("333, 333, 4444, 55555, 666666", texts, dates: dates)
+        XCTAssertEqual(hits.map(\.offset), [5, 4, 6, 3, 2, 1])
+        XCTAssertEqual(hits.map(\.keyword), [9, 3, 2, 2, 2, 2])
+    }
+
+    func testEqualKeywordsMatchAcrossUnicodeSpellings() {
+        let memory = UserMemory(url: nil, journal: Journal(url: nil))
+        let dates = [Date(timeIntervalSince1970: 1), Date(timeIntervalSince1970: 2)]
+        for word in ["café", "azxf\u{16D68}"] {
+            let texts = [word, word.decomposedStringWithCanonicalMapping]
+            for query in texts {
+                let hits = memory.rank(query, texts, dates: dates)
+                XCTAssertEqual(hits.map(\.offset), [1, 0])
+            }
+        }
+    }
+
+    func testShortQueryStillRanksSemanticMatchesWithoutKeywords() {
+        let memory = UserMemory(url: nil, journal: Journal(url: nil))
+        let texts = ["Project notes", "Other notes"]
+        let dates = [Date(), Date()]
+        XCTAssertTrue(memory.rank("UI", texts, dates: dates).isEmpty)
+
+        let embedder = Embedder(model: "test") { inputs in
+            .success(inputs.map { $0 == "Other notes" ? [0, 1] : [1, 0] })
+        }
+        memory.index = MemoryIndex(url: nil, journal: Journal(url: nil), embedder: embedder)
+        let hits = memory.rank("UI", texts, dates: dates)
+        XCTAssertEqual(hits.map(\.offset), [0])
+        XCTAssertEqual(hits.first?.keyword, 0)
+        XCTAssertEqual(hits.first?.semantic, 1)
+    }
+
     func testMeaningFindsWhatKeywordsMiss() throws {
         let memory = UserMemory(url: nil, journal: Journal(url: nil))
         _ = memory.remember("Has a corgi named Max", kind: .fact, source: "chat")
@@ -89,6 +145,80 @@ final class MemoryIndexTests: XCTestCase {
 
         reloaded.embedder = Embedder(model: "other-model", embed: MemoryIndexTests.fakeEmbedder().embed)
         XCTAssertEqual(reloaded.count, 0)
+    }
+
+    func testClearingMemoryDropsStoredAndPendingVectors() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("vectors.json")
+        let journal = Journal(url: nil)
+        let started = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let embedder = MemoryIndexTests.fakeEmbedder(calls: { texts in
+            if texts.contains("pending") {
+                started.signal()
+                XCTAssertEqual(release.wait(timeout: .now() + 5), .success)
+            }
+        })
+        let index = MemoryIndex(url: url, journal: journal, embedder: embedder)
+        let memory = UserMemory(url: nil, journal: journal)
+        memory.index = index
+        _ = try memory.remember("saved", source: "fixture").get()
+        index.waitForWarmUp()
+        index.flush()
+        XCTAssertEqual(MemoryIndex(url: url, journal: journal).count, 1)
+
+        _ = try memory.remember("pending", source: "fixture").get()
+        XCTAssertEqual(started.wait(timeout: .now() + 2), .success)
+        _ = try memory.remember("queued", source: "fixture").get()
+        memory.clear()
+        XCTAssertEqual(index.count, 0)
+        XCTAssertEqual(MemoryIndex(url: url, journal: journal).count, 0)
+        _ = try memory.remember("sushi", source: "fixture").get()
+        XCTAssertEqual(memory.search("food").map(\.text), ["sushi"])
+        release.signal()
+        index.waitForWarmUp()
+        index.flush()
+        XCTAssertEqual(index.count, 2)
+        let reopened = MemoryIndex(url: url, journal: journal, embedder: MemoryIndexTests.fakeEmbedder(calls: { _ in
+            XCTFail("the new query and document should still be cached")
+        }))
+        XCTAssertEqual(reopened.count, 2)
+        XCTAssertNotNil(reopened.similarities("food", to: ["sushi"]))
+    }
+
+    func testClearDuringSearchDropsKeywordMatchesToo() throws {
+        for conversations in [false, true] {
+            let journal = Journal(url: nil)
+            let memory = UserMemory(url: nil, journal: journal)
+            _ = try memory.remember("fixture phrase", source: "fixture").get()
+            memory.record(chat: "fixture", user: "fixture phrase", reply: "reply")
+            let embedder = MemoryIndexTests.fakeEmbedder(calls: { [weak memory] _ in memory?.clear() })
+            memory.index = MemoryIndex(url: nil, journal: journal, embedder: embedder)
+            if conversations {
+                XCTAssertTrue(memory.searchConversations("fixture phrase").isEmpty)
+            } else {
+                XCTAssertTrue(memory.search("fixture phrase").isEmpty)
+            }
+            XCTAssertTrue(memory.all.isEmpty)
+        }
+    }
+
+    func testOldIndexSnapshotCannotChangeNewMemory() throws {
+        let journal = Journal(url: nil)
+        let index = MemoryIndex(url: nil, journal: journal, embedder: MemoryIndexTests.fakeEmbedder())
+        let memory = UserMemory(url: nil, journal: journal)
+        memory.index = index
+        let old = index.snapshot
+        memory.clear()
+        _ = try memory.remember("new", source: "fixture").get()
+        index.waitForWarmUp()
+        old.prune(keeping: ["old"])
+        XCTAssertEqual(index.count, 1)
+        old.warm(["old"])
+        index.waitForWarmUp()
+        XCTAssertNil(old.similarities("query", to: ["old"]))
+        XCTAssertEqual(index.count, 1)
     }
 
     func testOldEmbeddingCannotFillTheIndexAfterChangingModels() throws {

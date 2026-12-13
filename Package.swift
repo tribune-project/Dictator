@@ -1,22 +1,25 @@
 // swift-tools-version:5.10
+import Foundation
 import PackageDescription
+
+let packagesDir = ProcessInfo.processInfo.environment["DICTATOR_PACKAGES_DIR"] ?? "../../packages"
 
 let package = Package(
     name: "AgentHarness",
     defaultLocalization: "en",
     platforms: [.macOS(.v14)],
     products: [
+        .library(name: "HarnessCore", targets: ["HarnessCore"]),
         .executable(name: "agent-harness", targets: ["AgentHarness"]),
         .executable(name: "AgentHarnessApp", targets: ["AgentHarnessApp"]),
         .executable(name: "dictator", targets: ["DictatorTool"])
     ],
     dependencies: [
-        .package(name: "TGUIKit", path: "../../packages/TGUIKit"),
-        .package(name: "ColorPalette", path: "../../packages/ColorPalette"),
-        .package(name: "NeuralActivityUI", path: "../../packages/NeuralActivityUI"),
-        .package(name: "Loom", path: "../../packages/Loom"),
-        .package(name: "LoomWidgets", path: "../../packages/LoomWidgets"),
-        .package(name: "LoomCompilerXPC", path: "../../packages/LoomCompilerXPC"),
+        .package(name: "ColorPalette", path: "\(packagesDir)/ColorPalette"),
+        .package(name: "NeuralActivityViews", path: "\(packagesDir)/NeuralActivityViews"),
+        .package(name: "Loom", path: "\(packagesDir)/Loom"),
+        .package(name: "LoomWidgets", path: "\(packagesDir)/LoomWidgets"),
+        .package(name: "LoomCompilerXPC", path: "\(packagesDir)/LoomCompilerXPC"),
     ],
     targets: [
         .executableTarget(name: "LoomCompileService", dependencies: [.product(name: "LoomCompilerServer", package: "LoomCompilerXPC")], swiftSettings: [.unsafeFlags(["-Onone"])]),
@@ -60,11 +63,13 @@ let package = Package(
             dependencies: [
                 "HarnessCore",
                 "DictatorSetup",
-                .product(name: "TGUIKit", package: "TGUIKit"),
-                .product(name: "NeuralActivityUI", package: "NeuralActivityUI"),
+                .product(name: "LoomCore", package: "Loom"),
+                .product(name: "LoomCompiler", package: "Loom"),
+                .product(name: "LoomUI", package: "Loom"),
+                .product(name: "NeuralActivityViews", package: "NeuralActivityViews"),
                 .product(name: "ColorPalette", package: "ColorPalette")
             ],
-            resources: [.process("Resources")]
+            resources: [.process("Resources"), .copy("LoomScreens")]
         ),
         .testTarget(
             name: "HarnessCoreTests",
@@ -72,7 +77,14 @@ let package = Package(
         ),
         .testTarget(
             name: "AgentHarnessAppTests",
-            dependencies: ["AgentHarnessApp", "HarnessCore", "DictatorSetup"]
+            dependencies: [
+                "AgentHarnessApp",
+                "HarnessCore",
+                "DictatorSetup",
+                .product(name: "LoomCore", package: "Loom"),
+                .product(name: "LoomCompiler", package: "Loom"),
+                .product(name: "LoomUI", package: "Loom")
+            ]
         )
     ]
 )

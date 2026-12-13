@@ -1,21 +1,23 @@
 import Foundation
 
 public final class WhisperVMRecognizer: DictationRecognizer, @unchecked Sendable {
-    public typealias Transcribe = (Data, [String], TimeInterval) -> Result<HarnessTranscript, HarnessFailure>
+    public typealias Transcribe = (Data, [String], [String], TimeInterval) -> Result<HarnessTranscript, HarnessFailure>
 
     public static let maximumBytes = 25 * 1024 * 1024
     public static let minimumTimeout: TimeInterval = 20
 
     public let kind = DictationEngineKind.whisper
     public let languages: [String]
+    public let hints: [String]
     private let transcribe: Transcribe
     private let lock = NSLock()
     private var samples: [Float] = []
     private var cancelled = false
     private var preferred: String?
 
-    public init(languages: [String], transcribe: @escaping Transcribe) {
+    public init(languages: [String], hints: [String] = [], transcribe: @escaping Transcribe) {
         self.languages = languages
+        self.hints = hints
         self.transcribe = transcribe
     }
 
@@ -51,18 +53,19 @@ public final class WhisperVMRecognizer: DictationRecognizer, @unchecked Sendable
 
     public func finish() async throws -> String {
         let clip = lock.withLock { samples }
-        let wav = DictationClip.wav(clip)
-        guard wav.count <= Self.maximumBytes else {
+        guard DictationClip.wavByteCount(samples: clip.count) <= Self.maximumBytes else {
             throw DictationRecognitionError.failed("The dictation is too long for Whisper.")
         }
+        let wav = DictationClip.wav(clip)
         let languages = lock.withLock { () -> [String] in
             guard let preferred, !preferred.isEmpty else { return self.languages }
             return [preferred] + self.languages.filter { $0 != preferred }
         }
         let transcribe = transcribe
+        let hints = hints
         let timeout = Self.timeout(samples: clip.count)
         let result = await Task.detached(priority: .userInitiated) {
-            transcribe(wav, languages, timeout)
+            transcribe(wav, languages, hints, timeout)
         }.value
         if lock.withLock({ cancelled }) {
             throw CancellationError()

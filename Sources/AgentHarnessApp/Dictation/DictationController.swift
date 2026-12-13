@@ -66,6 +66,7 @@ final class DictationLink: @unchecked Sendable {
     let diagnostics = DictationDiagnostics()
     var harness: Harness?
     var journal: Journal?
+    var vocabulary: DictationVocabularyStore?
     var driver: DictationSessionDriver?
 
     var settings: DictationSettings {
@@ -223,22 +224,30 @@ final class DictationLink: @unchecked Sendable {
         switch kind {
         case .speechTranscriber, .dictationTranscriber:
             if #available(macOS 26.0, *) {
+                let hints = vocabulary?.current.hints ?? []
                 return racing(kind) { [weak self] in
                     let recognizer = AppleAnalyzerRecognizer(kind: kind)
+                    recognizer.contextualStrings = hints
                     recognizer.log = { line in self?.log(line) }
                     return recognizer
                 }
             }
             return nil
         case .speechRecognizer:
-            return racing(kind) { LegacySpeechRecognizer() }
+            let hints = vocabulary?.current.hints ?? []
+            return racing(kind) {
+                let recognizer = LegacySpeechRecognizer()
+                recognizer.contextualStrings = hints
+                return recognizer
+            }
         case .whisper:
             guard let harness else { return nil }
             let settings = settings
             let planned = locales.compactMap { Locale(identifier: $0).language.languageCode?.identifier }
             let languages = WhisperVMRecognizer.languages(locale: locale.identifier(.bcp47), extra: planned + settings.whisperLanguages)
-            return WhisperVMRecognizer(languages: languages) { audio, languages, timeout in
-                harness.transcribe(audio, languages: languages, timeout: timeout)
+            let hints = vocabulary?.current.hints ?? []
+            return WhisperVMRecognizer(languages: languages, hints: hints) { audio, languages, hints, timeout in
+                harness.transcribe(audio, languages: languages, hints: hints, timeout: timeout)
             }
         case .tinyasr:
             guard let harness else { return nil }
@@ -268,6 +277,7 @@ final class DictationLink: @unchecked Sendable {
         if update.decided, let language = update.language, !DictationShownText.text(of: update).isEmpty {
             tracks[id, default: DictationSessionTrack()].language = language
         }
+        let vocabulary = self.vocabulary?.current ?? DictationVocabulary(entries: [])
         var stable: String?
         if update.decided {
             var words = stableWords[id] ?? DictationStableWords()
@@ -275,11 +285,11 @@ final class DictationLink: @unchecked Sendable {
             live.committed = words.typeable(committed: update.committed, volatile: update.volatile)
             stableWords[id] = words
             if DictationLiveTyping.enabled(settings: settings, update: live) {
-                stable = live.committed
+                stable = vocabulary.apply(vocabulary.holdBack(live.committed))
             }
         }
         if settings.typesAsYouSpeak, !settings.copyOnly {
-            DictationPaster.shared.typeLive(session: id, heard: DictationShownText.text(of: update), stable: stable, target: peekTarget(id)) { [weak self] in
+            DictationPaster.shared.typeLive(session: id, heard: vocabulary.apply(DictationShownText.text(of: update)), stable: stable, target: peekTarget(id)) { [weak self] in
                 !(self?.stopped ?? true)
             }
         }
@@ -311,11 +321,27 @@ final class DictationLink: @unchecked Sendable {
         let target = takeTarget(id)
         let secure = secured.contains(id)
         secured = secured.filter { $0 > id }
+        let vocabulary = self.vocabulary?.current ?? DictationVocabulary(entries: [])
         cleaning.async { [weak self] in
             guard let self else { return }
-            let final = settings.cleanUp ? self.cleaned(text, target: target, secure: secure) : text
-            self.paste(id, final, target: target, settings: settings, paster: paster, done: done)
+            let passwordField = Self.passwordField(target, secure: secure)
+            let final = Self.finalText(text, vocabulary: vocabulary, cleanUp: settings.cleanUp, passwordField: passwordField) {
+                self.cleaned($0, target: target, secure: secure)
+            }
+            self.paste(id, final, target: target, passwordField: passwordField, settings: settings, paster: paster, done: done)
         }
+    }
+
+    static func finalText(_ text: String, vocabulary: DictationVocabulary, cleanUp: Bool, passwordField: Bool, clean: (String) -> String) -> String {
+        guard !passwordField else {
+            return cleanUp ? clean(text) : text
+        }
+        let heard = vocabulary.apply(text)
+        return cleanUp ? vocabulary.apply(clean(heard)) : heard
+    }
+
+    private static func passwordField(_ target: DictationPressTarget?, secure: Bool) -> Bool {
+        secure || target?.focus?.secure == true || DictationEventTap.secureEventInputEnabled
     }
 
     func noteSecureInput() {
@@ -327,7 +353,7 @@ final class DictationLink: @unchecked Sendable {
         guard DictationCleanup.worthCleaning(text) else {
             return text
         }
-        guard !secure, target?.focus?.secure != true, !DictationEventTap.secureEventInputEnabled else {
+        guard !Self.passwordField(target, secure: secure) else {
             log("clean-up skipped for a password field")
             return text
         }
@@ -335,7 +361,7 @@ final class DictationLink: @unchecked Sendable {
         guard let harness, started >= cleanUpPausedUntil else {
             return text
         }
-        let result = harness.cleanDictation(text)
+        let result = harness.cleanDictation(text, glossary: vocabulary?.current.hints ?? [])
         let elapsed = Double(DictationClock.saturating(DictationClock.now(), since: started)) / 1_000_000_000
         switch result {
         case .success(let value):
@@ -352,13 +378,17 @@ final class DictationLink: @unchecked Sendable {
         }
     }
 
-    private func paste(_ id: UInt64, _ text: String, target: DictationPressTarget?, settings: DictationSettings, paster: DictationPaster, done: @escaping (DictationInsertOutcome, UInt64) -> Void) {
+    private func paste(_ id: UInt64, _ text: String, target: DictationPressTarget?, passwordField: Bool, settings: DictationSettings, paster: DictationPaster, done: @escaping (DictationInsertOutcome, UInt64) -> Void) {
         let mode: DictationPasteMode = settings.copyOnly ? .copyOnly : .continue
         paster.paste(text, target: target, mode: mode, keepOnClipboard: !settings.restoreClipboard, session: id, commit: { [weak self] in
             !(self?.stopped ?? true)
         }, completion: { outcome in
+            let secure = passwordField || Self.passwordField(target, secure: false)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
+                    if settings.historyLimit != .off {
+                        DictationHistory.shared.record(text, outcome: outcome, secure: secure)
+                    }
                     DictationController.shared.pasted(job: id, outcome: outcome)
                 }
             }
@@ -437,7 +467,6 @@ final class DictationController: ObservableObject {
     @Published private(set) var listenerFailed = false
     @Published private(set) var lastMessage: String?
     @Published private(set) var lastOutcome: DictationSessionOutcome?
-    @Published private(set) var hasLastDictation = false
     @Published private(set) var tryingOut = false
 
     let link = DictationLink()
@@ -547,7 +576,9 @@ final class DictationController: ObservableObject {
         let harness = HarnessController.shared.harness
         link.harness = harness
         link.journal = harness?.journal
+        link.vocabulary = store.vocabulary
         link.stopped = false
+        DictationHistory.shared.limit = store.settings.historyLimit
         previous = store.settings
         link.settings = store.settings
         DictationKeyLayoutCache.shared.start()
@@ -1333,6 +1364,7 @@ final class DictationController: ObservableObject {
     }
 
     private func settingsChanged(_ settings: DictationSettings) {
+        DictationHistory.shared.limit = settings.historyLimit
         let delta = DictationSettingsDelta.between(previous, settings)
         previous = settings
         link.settings = settings
@@ -1455,16 +1487,6 @@ final class DictationController: ObservableObject {
     func menuCancel() {
         listener?.stopRecording()
         link.send(.menuCancel(at: DictationClock.now()))
-    }
-
-    func pasteLast() {
-        DictationPaster.shared.pasteLast(keepOnClipboard: !store.settings.restoreClipboard) { outcome in
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    DictationController.shared.lastMessage = outcome.message
-                }
-            }
-        }
     }
 
     func reopen() {
@@ -1618,9 +1640,6 @@ final class DictationController: ObservableObject {
     func pasted(job: UInt64, outcome: DictationPasteOutcome) {
         pastes[job] = outcome
         lastMessage = outcome.message
-        if DictationPaster.shared.hasLastDictation != hasLastDictation {
-            hasLastDictation = DictationPaster.shared.hasLastDictation
-        }
     }
 
     private func unavailable(_ reason: String) {

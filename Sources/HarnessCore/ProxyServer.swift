@@ -59,6 +59,7 @@ public final class ProxyServer {
     public var onToolResults: (([ToolIO]) -> Void)?
     public var onCompletionRequest: ((Data) -> Void)?
     public var modelEfforts: (String, String) -> ModelEfforts? = { provider, model in ModelEffortCatalog.table(provider: provider, model: model) }
+    public var designModel: () -> String? = { nil }
     public static let memoryCallsPerHour = 240
     let memoryCalls = RateWindow(limit: ProxyServer.memoryCallsPerHour, window: 3600)
 
@@ -76,8 +77,12 @@ public final class ProxyServer {
     private let agents: CustomAgents?
     private let integrations: Integrations?
     private let connectionQueue = DispatchQueue(label: "agent-harness.proxy", attributes: .concurrent)
+    public var resolvesGuestNames: Bool
+    var guestNames = GuestNameLookup()
+    private var guestNamesSeen = false
     private let harnessLock = NSLock()
     private var harnessCalls = 0
+    private var remoteConnections = 0
     public var onGuestEvent: ((String) -> Void)?
     public var serverless: ServerlessDeployProxy?
     public var maintenanceScript: String?
@@ -89,6 +94,7 @@ public final class ProxyServer {
     public var openURL: ((URL) -> Void)?
     public var chatGPT: ChatGPTAccount?
     var calendarTools: GoogleCalendarTools?
+    var macApps: [MacAppPlugin: MacAppTools] = [:]
     var macCalendar: MacCalendarTools?
 
     var activeCalendar: CalendarToolBackend? {
@@ -132,7 +138,7 @@ public final class ProxyServer {
 
     public var macMCP: MacMCPServers? {
         didSet {
-            tools.register("macmcp", macMCP.map { servers in MacMCPToolHandler(servers: servers, calendar: { [weak self] in self?.activeCalendar }) })
+            tools.register("macmcp", macMCP.map { servers in MacMCPToolHandler(servers: servers, apps: { [weak self] in self?.macApps ?? [:] }, calendar: { [weak self] in self?.activeCalendar }) })
         }
     }
 
@@ -216,6 +222,7 @@ public final class ProxyServer {
 
     public init(config: HarnessConfig, llmKey: String?, agentAPIKey: String, journal: Journal, usageURL: URL?, broker: ActionBroker? = nil, macScripts: MacScriptBroker? = nil, secrets: SecretVault? = nil, tasks: BackgroundTasks? = nil, widgets: WidgetLibrary? = nil, widgetRunner: ActionBroker? = nil, uploads: UploadStore? = nil, automations: Automations? = nil, agents: CustomAgents? = nil, integrations: Integrations? = nil, missions: Missions? = nil, timers: ChatTimers? = nil, appHooks: AppHooks? = nil, groups: AgentGroups? = nil) {
         self.config = config
+        self.resolvesGuestNames = config.internet
         self.automations = automations
         self.agents = agents
         self.integrations = integrations
@@ -230,9 +237,9 @@ public final class ProxyServer {
         self.journal = journal
         self.chatGPTSockets = ChatGPTSockets(journal: journal)
         self.responseOptionsValue = config.responseOptions
-        self.llmValue = LLMPolicy(defaultModel: config.model, allowedModels: config.allowedModels, maxTokens: config.maxTokens, effort: config.effort, provider: config.provider, lanes: LLMPolicy.lanes(config))
+        self.llmValue = LLMPolicy(defaultModel: config.model, allowedModels: config.allowedModels, maxTokens: config.maxTokens, effort: config.effort, provider: config.provider, lanes: LLMPolicy.lanes(config), customEffort: config.customEndpoint(config.provider)?.sendsEffort ?? false)
         self.usage = UsageCounter(url: usageURL, limit: config.dailyRequestLimit)
-        self.bootstrap = GuestScripts.bootstrap(config: config, agentAPIKey: agentAPIKey)
+        self.bootstrap = GuestScripts.bootstrap(config: config, agentAPIKey: agentAPIKey, runtime: true)
         tools.register("telegram", broker.map { TelegramToolHandler(broker: $0) })
         tools.register("mac", macScripts.map { MacScriptToolHandler(scripts: $0) })
         tools.register("secrets", secrets.map { SecretToolHandler(secrets: $0, journal: journal) })
@@ -354,14 +361,24 @@ public final class ProxyServer {
     static let replyWait = 60
     static let apiIdleTimeout: TimeInterval = 300
 
-    public func accept(fd: Int32, privileged: Bool = false) {
+    public func accept(fd: Int32, privileged: Bool = false, remoteToken: String? = nil) {
+        if remoteToken != nil {
+            guard enterRemote() else {
+                journal.log("proxy", "refused a remote connection: \(ProxyServer.maxRemoteConnections) are already open")
+                close(fd)
+                return
+            }
+        }
         var receive = timeval(tv_sec: ProxyServer.requestWait, tv_usec: 0)
         var send = timeval(tv_sec: ProxyServer.replyWait, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &receive, socklen_t(MemoryLayout<timeval>.size))
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &send, socklen_t(MemoryLayout<timeval>.size))
         connectionQueue.async { [self] in
-            serve(fd: fd, privileged: privileged)
+            serve(fd: fd, privileged: privileged, remoteToken: remoteToken)
             close(fd)
+            if remoteToken != nil {
+                leaveRemote()
+            }
         }
     }
 
@@ -369,12 +386,31 @@ public final class ProxyServer {
         serve(fd: fd, privileged: false)
     }
 
-    func serve(fd: Int32, privileged: Bool) {
+    func serve(fd: Int32, privileged: Bool, remoteToken: String? = nil) {
         let reader = HTTPRequestReader(source: FileDescriptorSource(fd: fd))
         let writer = SocketWriter(fd: fd)
         do {
-            guard var request = try reader.readRequest() else { return }
-            request.privileged = privileged
+            var origin: EgressProcess?
+            var bridged = false
+            if privileged, let line = try reader.readPrefixedLine(prefix: ProxyServer.originPrefix) {
+                bridged = true
+                origin = (try? JSONSerialization.jsonObject(with: Data(line.utf8))).flatMap(ProxyServer.egressProcess) ?? EgressProcess(known: false, live: true)
+                noteIdentifyingBridge()
+            }
+            var admitted = true
+            guard var request = try reader.readRequest(admitting: { head in
+                if let remoteToken {
+                    admitted = admitRemote(head, token: remoteToken, writer: writer)
+                }
+                return admitted
+            }) else { return }
+            guard admitted else { return }
+            request.privileged = privileged && !bridged
+            request.origin = origin
+            if request.method == "POST", request.path == ProxyServer.tunnelPath {
+                tunnel(request, fd: fd, reader: reader, writer: writer)
+                return
+            }
             handle(request, writer: writer)
         } catch {
             journal.log("proxy", "bad request: \(error)")
@@ -383,6 +419,106 @@ public final class ProxyServer {
     }
 
     static var maxHarnessCalls = 32
+    static let tunnelPath = "/harness/egress/tunnel"
+    static let maxTunnels = 128
+    static let grantLifetime: TimeInterval = 120
+    var tunnelAllowsLocalTargets = false
+    private let tunnelLock = NSLock()
+    private var tunnelCount = 0
+    private var egressGrants: [String: Date] = [:]
+
+    private static func grantKey(host: String, port: Int) -> String {
+        return "\(host.lowercased()):\(port)"
+    }
+
+    private func recordEgressGrant(host: String, port: Int) {
+        let now = Date()
+        tunnelLock.lock()
+        egressGrants = egressGrants.filter { now.timeIntervalSince($0.value) < ProxyServer.grantLifetime }
+        egressGrants[ProxyServer.grantKey(host: host, port: port)] = now
+        tunnelLock.unlock()
+    }
+
+    private func hasEgressGrant(host: String, port: Int) -> Bool {
+        tunnelLock.lock()
+        defer { tunnelLock.unlock() }
+        guard let granted = egressGrants[ProxyServer.grantKey(host: host, port: port)] else {
+            return false
+        }
+        return Date().timeIntervalSince(granted) < ProxyServer.grantLifetime
+    }
+
+    private func enterTunnel() -> Bool {
+        tunnelLock.lock()
+        defer { tunnelLock.unlock() }
+        guard tunnelCount < ProxyServer.maxTunnels else {
+            return false
+        }
+        tunnelCount += 1
+        return true
+    }
+
+    private func leaveTunnel() {
+        tunnelLock.lock()
+        tunnelCount -= 1
+        tunnelLock.unlock()
+    }
+
+    private func tunnel(_ request: HTTPRequest, fd: Int32, reader: HTTPRequestReader, writer: SocketWriter) {
+        func refuse(_ reason: String) {
+            journal.log("guard", "refused a tunnel through the Mac: \(reason)")
+            writer.respondJSON(status: 403, ["error": reason])
+        }
+        guard request.privileged else {
+            refuse("only root's reserved vsock ports may open it")
+            return
+        }
+        guard config.internet else {
+            refuse("the agent has no internet access")
+            return
+        }
+        guard !tools.lockdown() else {
+            refuse("Lockdown is on")
+            return
+        }
+        guard let object = (try? JSONSerialization.jsonObject(with: request.body)) as? [String: Any], let host = object["host"] as? String, let port = (object["port"] as? NSNumber)?.intValue else {
+            writer.respondJSON(status: 400, ["error": "expected {\"host\": ..., \"port\": ...}"])
+            return
+        }
+        guard !ServerlessDeployProxy.blocksEgress(host) else {
+            refuse("\(host) isn't reachable from the agent")
+            return
+        }
+        guard hasEgressGrant(host: host, port: port) else {
+            refuse("\(host):\(port) wasn't just allowed")
+            return
+        }
+        guard enterTunnel() else {
+            journal.log("proxy", "busy: \(ProxyServer.maxTunnels) tunnels through the Mac are open; refused \(host):\(port)")
+            writer.respondJSON(status: 503, ["error": "Dictator has \(ProxyServer.maxTunnels) connections through the Mac open; try again in a moment"])
+            return
+        }
+        defer { leaveTunnel() }
+        EgressTunnel(host: host, port: port, fd: fd, buffered: reader.takeBufferedBytes(), writer: writer, log: { [journal] line in journal.log("guard", line) }, allowsLocalTargets: tunnelAllowsLocalTargets).run()
+    }
+
+    static var maxRemoteConnections = 16
+
+    private func enterRemote() -> Bool {
+        harnessLock.lock()
+        defer { harnessLock.unlock() }
+        guard remoteConnections < ProxyServer.maxRemoteConnections else {
+            return false
+        }
+        remoteConnections += 1
+        return true
+    }
+
+    private func leaveRemote() {
+        harnessLock.lock()
+        remoteConnections -= 1
+        harnessLock.unlock()
+    }
 
     private func enterHarness() -> Bool {
         harnessLock.lock()
@@ -400,10 +536,38 @@ public final class ProxyServer {
         harnessLock.unlock()
     }
 
+    func admitRemote(_ head: HTTPRequest, token: String, writer: SocketWriter) -> Bool {
+        guard ProxyServer.bearerMatches(head.header("Authorization"), token: token) else {
+            journal.log("proxy", "refused \(head.method) \(head.path) from the remote agent: missing or wrong proxy token")
+            writer.respondJSON(status: 401, ["error": ["message": "unauthorized", "type": "harness_policy"]])
+            return false
+        }
+        guard head.query == nil, ProxyServer.remoteRoutes.contains(where: { $0 == (head.method, head.path) }) else {
+            journal.log("proxy", "blocked \(head.method) \(head.target) from the remote agent: remote mode serves only POST chat/completions and GET models, without a query")
+            writer.respondJSON(status: 404, ["error": "unknown route"])
+            return false
+        }
+        return true
+    }
+
+    static let remoteRoutes = [("POST", "/llm/v1/chat/completions"), ("GET", "/llm/v1/models")]
+
+    static func bearerMatches(_ header: String?, token: String) -> Bool {
+        guard !token.isEmpty, let header, header.hasPrefix("Bearer ") else {
+            return false
+        }
+        let presented = Array(header.dropFirst("Bearer ".count).utf8)
+        let expected = Array(token.utf8)
+        guard presented.count == expected.count else {
+            return false
+        }
+        return zip(presented, expected).reduce(UInt8(0)) { $0 | ($1.0 ^ $1.1) } == 0
+    }
+
     public func handle(_ request: HTTPRequest, writer: SocketWriter) {
         let path = request.path
         if path.hasPrefix("/harness/") {
-            let light = (request.method != "POST" && path != "/harness/widgets/next") || path == "/harness/log"
+            let light = (request.method != "POST" && path != "/harness/widgets/next") || path == "/harness/log" || path == GuestNameLookup.route
             if !light {
                 guard enterHarness() else {
                     journal.log("proxy", "busy: \(ProxyServer.maxHarnessCalls) tool calls already waiting; refused \(request.method) \(path)")
@@ -432,7 +596,83 @@ public final class ProxyServer {
         }
     }
 
-    static let rootOnly: Set<String> = ["/harness/egress", "/harness/guardian/next", "/harness/guardian/result", "/harness/guardian/claim"]
+    private func resolveGuestName(_ request: HTTPRequest, writer: SocketWriter) {
+        guard resolvesGuestNames else {
+            writer.respondJSON(status: 403, ["error": "the VM has no internet access"])
+            return
+        }
+        guard let object = (try? JSONSerialization.jsonObject(with: request.body)) as? [String: Any], let name = (object["name"] as? String).flatMap(GuestNameLookup.acceptable) else {
+            writer.respondJSON(status: 400, ["error": "expected {\"name\": a public host name}"])
+            return
+        }
+        guard let addresses = guestNames.addresses(of: name) else {
+            writer.respondJSON(status: 503, ["error": "the Mac didn't answer in time"])
+            return
+        }
+        tools.guardian?.noteResolved(name, addresses: addresses)
+        harnessLock.lock()
+        let first = !guestNamesSeen
+        guestNamesSeen = true
+        harnessLock.unlock()
+        if first {
+            journal.log("egress", "the VM looks up host names through the Mac's own resolver, not the NAT network's DNS")
+        }
+        writer.respondJSON(status: 200, ["addresses": addresses])
+    }
+
+    public static let originPrefix = "HARNESS-ORIGIN "
+    public static let unidentifiedCaller = "hook-unidentified-call"
+    private var identifyingBridgeSeen = false
+
+    private func noteIdentifyingBridge() {
+        harnessLock.lock()
+        let first = !identifyingBridgeSeen
+        identifyingBridgeSeen = true
+        harnessLock.unlock()
+        if first {
+            journal.log("guard", "the root caller bridge reached Dictator: tool calls are now attributed by the program that made them")
+        }
+    }
+
+    func callerPin(for request: HTTPRequest) -> (session: String?, windowlessTaint: Bool?) {
+        if request.privileged, request.origin == nil {
+            return (InjectionGuard.unattributed, true)
+        }
+        guard let guardian = tools.guardian else {
+            return (nil, nil)
+        }
+        harnessLock.lock()
+        let identifying = identifyingBridgeSeen
+        harnessLock.unlock()
+        guard let origin = request.origin.map(guardian.resolveOutsideCaller) else {
+            return (identifying ? ProxyServer.unidentifiedCaller : nil, nil)
+        }
+        if origin.known, origin.window != InjectionGuard.ambiguousWindow, let window = guardian.window(id: origin.window) {
+            return (window.session, nil)
+        }
+        let running = tools.running()
+        if origin.known, origin.window.isEmpty {
+            let live = origin.live ? guardian.liveWindowSessions(origin.liveWindows) : []
+            let tainted = live?.filter { guardian.isTainted($0) }
+            if running.isEmpty {
+                return (InjectionGuard.unattributed, tainted?.isEmpty != true)
+            }
+            guard let tainted else {
+                return (ProxyServer.unidentifiedCaller, nil)
+            }
+            guard !tainted.isEmpty else {
+                return (nil, nil)
+            }
+            return (guardian.strictest(running + tainted), nil)
+        }
+        let candidates = running + [guardian.latestWindow()?.session].compactMap { $0 }
+        guard let strictest = guardian.strictest(candidates), guardian.isTainted(strictest) else {
+            return (ProxyServer.unidentifiedCaller, nil)
+        }
+        return (strictest, nil)
+    }
+
+    static let rootOnly: Set<String> = ["/harness/egress", ProxyServer.tunnelPath, GuestNameLookup.route, "/harness/guardian/next", "/harness/guardian/result", "/harness/guardian/claim", GuestGuardian.clockRoute]
     private var rootSeen = Set<String>()
 
     private func handleHarness(_ request: HTTPRequest, writer: SocketWriter) {
@@ -442,7 +682,7 @@ public final class ProxyServer {
                 writer.respondJSON(status: 403, ["error": "only Dictator's root services may call this"])
                 return
             }
-            let who = request.path == "/harness/egress" ? "egress relay" : "guardian"
+            let who = request.path.hasPrefix("/harness/egress") || request.path == GuestNameLookup.route ? "egress relay" : "guardian"
             harnessLock.lock()
             let first = rootSeen.insert(who).inserted
             harnessLock.unlock()
@@ -601,8 +841,15 @@ public final class ProxyServer {
                 writer.respondJSON(status: 200, ["allow": false])
                 return
             }
-            let allow = tools.guardian?.egress(host: host, port: (object["port"] as? NSNumber)?.intValue ?? 443, dns: object["dns"] as? Bool ?? false, running: tools.running(), process: ProxyServer.egressProcess(object["process"])) ?? true
+            let port = (object["port"] as? NSNumber)?.intValue ?? 443
+            let dns = object["dns"] as? Bool ?? false
+            let allow = tools.guardian?.egress(host: host, port: port, dns: dns, running: tools.running(), process: ProxyServer.egressProcess(object["process"])) ?? true
+            if allow, !dns {
+                recordEgressGrant(host: host, port: port)
+            }
             writer.respondJSON(status: 200, ["allow": allow])
+        case ("POST", GuestNameLookup.route):
+            resolveGuestName(request, writer: writer)
         case ("GET", "/harness/guardian/next"):
             guard let guardianRunner else {
                 writer.respondJSON(status: 403, ["error": "not the guardian"])
@@ -638,11 +885,15 @@ public final class ProxyServer {
             let caller = tools.builtinCaller(agentSession: object["session_id"] as? String ?? "", conversation: object["conversation_id"] as? String ?? "", running: tools.running())
             let refusal = guardian.builtin(session: caller.session, scope: caller.scope, tool: tool, arguments: object["args"] as? [String: Any] ?? [:], callId: object["tool_call_id"] as? String ?? "")
             writer.respondJSON(status: 200, refusal.map { ["allow": false, "message": $0] } ?? ["allow": true])
+        case ("GET", GuestGuardian.clockRoute):
+            writer.respondJSON(status: 200, ["now": Date().timeIntervalSince1970])
         case ("GET", "/harness/ping"):
             writer.respond(status: 200, contentType: "text/plain", body: Data("pong\n".utf8))
         case ("POST", let path) where path.hasPrefix("/harness/"):
             let parts = path.dropFirst("/harness/".count).split(separator: "/", maxSplits: 1).map(String.init)
-            guard parts.count == 2, let reply = ToolCallScope.run({ tools.call(service: parts[0], tool: parts[1], body: request.body) }) else {
+            let pin = callerPin(for: request)
+            let legacyBridge = request.origin == nil && pin.session == nil
+            guard parts.count == 2, let reply = ToolCallScope.run(pinned: pin.session, windowlessTaint: pin.windowlessTaint, legacyBridge: legacyBridge, { tools.call(service: parts[0], tool: parts[1], body: request.body) }) else {
                 writer.respondJSON(status: 404, ["error": "unknown harness route"])
                 return
             }
@@ -662,7 +913,11 @@ public final class ProxyServer {
             return nil
         }
         let window = (object["window"] as? String ?? "").filter { $0.isASCII && ($0.isLetter || $0.isNumber) }
-        return EgressProcess(window: String(window.prefix(32)), known: object["known"] as? Bool ?? false, label: String((object["label"] as? String ?? "").prefix(160)), live: object["live"] as? Bool ?? true, fetchOnly: object["fetch"] as? Bool ?? false)
+        var process = EgressProcess(window: String(window.prefix(32)), known: object["known"] as? Bool ?? false, label: String((object["label"] as? String ?? "").prefix(160)), live: object["live"] as? Bool ?? true, fetchOnly: object["fetch"] as? Bool ?? false)
+        process.liveWindows = object["live_windows"] as? [String]
+        process.outside = object["outside"] as? Bool ?? false
+        process.update = object["update"] as? Bool ?? false
+        return process
     }
 
     static func toolLine(service: String, tool: String, reply: ToolReply) -> String {
@@ -720,7 +975,7 @@ public final class ProxyServer {
 
     public func updateModel(_ model: String, effort: String, lanes: [AgentLane: LLMPolicy.LaneRoute] = [:]) {
         llmLock.lock()
-        llmValue = LLMPolicy(defaultModel: model, allowedModels: [], maxTokens: llmValue.maxTokens, effort: effort, provider: llmValue.provider, lanes: lanes)
+        llmValue = LLMPolicy(defaultModel: model, allowedModels: [], maxTokens: llmValue.maxTokens, effort: effort, provider: llmValue.provider, lanes: lanes, customEffort: llmValue.customEffort)
         llmLock.unlock()
         journal.log("llm", "now using \(model)\(effort.isEmpty ? "" : " with \(effort) effort")")
     }
@@ -728,7 +983,7 @@ public final class ProxyServer {
     private func handleLLM(_ request: HTTPRequest, key: String, writer: SocketWriter) {
         let llm = self.llm
         let provider = llm.provider
-        switch llm.decide(path: request.path, method: request.method, body: request.body, efforts: { [weak self] model in self?.modelEfforts(provider, model) }) {
+        switch llm.decide(path: request.path, method: request.method, body: request.body, efforts: { [weak self] model in self?.modelEfforts(provider, model) }, design: { [weak self] in self?.designModel() }) {
         case let .reject(status, message):
             if status != 404 {
                 journal.log("llm", "rejected \(request.method) \(request.path): \(message)")
@@ -776,7 +1031,8 @@ public final class ProxyServer {
                 forwardToChatGPT(request, upstreamPath: upstreamPath, body: body, isCompletion: isCompletion, writer: writer)
                 return
             }
-            if isCompletion, let chat = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any], LLMPolicy.wantsResponses(provider: config.provider, model: chat["model"] as? String ?? "") {
+            if isCompletion, request.method == "POST", let chat = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any],
+               LLMPolicy.wantsResponses(provider: provider, model: chat["model"] as? String ?? "", api: config.customEndpoint(provider)?.api ?? .auto) {
                 forwardAsResponses(chat: chat, key: key, session: openCodeSession, writer: writer)
                 return
             }
@@ -784,7 +1040,11 @@ public final class ProxyServer {
                 writer.respondJSON(status: 500, ["error": ["message": "bad upstream url"]])
                 return
             }
-            if let query = request.query, var components = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            if let query = request.query {
+                guard LLMPolicy.isForwardableQuery(query), var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+                    writer.respondJSON(status: 400, ["error": ["message": "bad query"]])
+                    return
+                }
                 components.percentEncodedQuery = query
                 url = components.url ?? url
             }
@@ -917,7 +1177,7 @@ public final class ProxyServer {
                 writer.respondJSON(status: 400, ["error": ["message": "request body is not a json object", "type": "harness_policy"]])
                 return
             }
-            let translated = ResponsesBridge.request(fromChat: chat, options: responseOptions)
+            let translated = ResponsesBridge.request(fromChat: chat, options: responseOptions, chatGPTSignIn: true, conversation: request.header(OpenCodeGo.sessionHeader))
             upstream = URLRequest(url: URL(string: base + "/responses")!)
             upstream.httpMethod = "POST"
             upstream.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -967,14 +1227,15 @@ public final class ProxyServer {
         }
         upstream.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         let conversation = upstream.value(forHTTPHeaderField: "session_id")
-        if isCompletion, let conversation, chatGPTGiveUps.justGaveUp(conversation) {
-            journal.log("llm", "← ChatGPT gave up on this conversation \(Int(ChatGPTGiveUps.window))s ago or less; answered the repeat with the same error instead of waiting again")
+        let retryKey = isCompletion ? upstream.httpBody.map(LoopCuts.fingerprint) : nil
+        if let retryKey, chatGPTGiveUps.justGaveUp(retryKey) {
+            journal.log("llm", "← ChatGPT gave up on this request \(Int(ChatGPTGiveUps.window))s ago or less; answered the repeat with the same error instead of waiting again")
             ProxyServer.respondNotAnswering(writer)
             return
         }
         let started = Date()
-        if isCompletion, let translator = translating, let socketRequest, UpstreamFetcher.protocolClasses == nil, webSocketsEnabled(), !chatGPTSockets.isPaused {
-            if streamOverChatGPTSocket(base: base, token: token, request: socketRequest, writer: writer, translator: translator, started: started) {
+        if isCompletion, let translator = translating, let socketRequest, let retryKey, UpstreamFetcher.protocolClasses == nil, webSocketsEnabled(), !chatGPTSockets.isPaused {
+            if streamOverChatGPTSocket(base: base, token: token, request: socketRequest, retryKey: retryKey, writer: writer, translator: translator, started: started) {
                 if translator.looping {
                     loopCuts.record(loopFingerprint)
                 }
@@ -995,7 +1256,7 @@ public final class ProxyServer {
             }
             guard attempt < ProxyServer.chatGPTAttempts, let previous = translating else {
                 journal.log("llm", "← ChatGPT sent nothing for \(Int(ProxyServer.chatGPTFirstByteTimeout))s, \(attempt) attempts; giving up")
-                conversation.map { chatGPTGiveUps.record($0) }
+                if let retryKey { chatGPTGiveUps.record(retryKey) }
                 ProxyServer.respondNotAnswering(writer)
                 return
             }
@@ -1010,7 +1271,7 @@ public final class ProxyServer {
         }
         if result.idled {
             journal.log("llm", "ChatGPT stopped sending for \(Int(ProxyServer.chatGPTIdleTimeout))s in the middle of an answer; ended it with an error")
-            conversation.map { chatGPTGiveUps.record($0) }
+            if let retryKey { chatGPTGiveUps.record(retryKey) }
         }
         if isCompletion, let reason = ProxyServer.dropsServiceTier(status: result.status, error: result.errorText), dropServiceTier() {
             journal.log("llm", "priority speed turned off until Dictator restarts: the ChatGPT plan answered \(result.status) (\(reason))")
@@ -1108,17 +1369,17 @@ final class ChatGPTGiveUps {
     private let lock = NSLock()
     private var stamps: [String: Date] = [:]
 
-    func record(_ conversation: String, now: Date = Date()) {
+    func record(_ requestKey: String, now: Date = Date()) {
         lock.lock()
         defer { lock.unlock() }
         stamps = stamps.filter { now.timeIntervalSince($0.value) < ChatGPTGiveUps.window }
-        stamps[conversation] = now
+        stamps[requestKey] = now
     }
 
-    func justGaveUp(_ conversation: String, now: Date = Date()) -> Bool {
+    func justGaveUp(_ requestKey: String, now: Date = Date()) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        guard let stamp = stamps[conversation] else {
+        guard let stamp = stamps[requestKey] else {
             return false
         }
         return now.timeIntervalSince(stamp) < ChatGPTGiveUps.window

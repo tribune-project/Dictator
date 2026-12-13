@@ -246,6 +246,20 @@ final class LiveTurnsTests: XCTestCase {
         XCTAssertEqual(lines.filter { $0["reply"] != nil }.count, 1)
     }
 
+    func testReplayOffsetsUseBytesEvenInsideACharacter() {
+        let text = "A😀e\u{301}B"
+        let cases = [
+            (-1, text), (0, text), (1, "😀e\u{301}B"),
+            (2, "\u{FFFD}\u{FFFD}\u{FFFD}e\u{301}B"),
+            (5, "e\u{301}B"), (6, "\u{301}B"), (7, "\u{FFFD}B"),
+            (text.utf8.count, ""), (Int.max, "")
+        ]
+        for (offset, expected) in cases {
+            let result = LiveTurn.skip(text, bytes: offset)
+            XCTAssertEqual(Array(result.utf8), Array(expected.utf8), "offset \(offset)")
+        }
+    }
+
     func testReplayStopsAtTheLastWholeScalarWithinItsByteLimit() {
         let turn = LiveTurns().begin(chat: "fixture", key: "fixture", clientTurn: nil, stream: nil)
         let prefix = String(repeating: "a", count: LiveTurn.maxText - 3)
@@ -290,6 +304,26 @@ final class LiveTurnsTests: XCTestCase {
         let progress = attached.lines().compactMap { $0["progress"] as? [String: Any] }
         XCTAssertEqual(progress.map { $0["id"] as? String }, ["t1", "t2"], "the client saw two of t1's lines, which are kept as one: it still gets t1's last state and all of t2")
         XCTAssertEqual(progress.first?["status"] as? String, "done")
+    }
+
+    func testReplayKeepsSequenceNumbersWithTheirEventsUntilCompaction() throws {
+        var clock = Date(timeIntervalSince1970: 1_800_000_000)
+        let turns = LiveTurns(now: { clock })
+        let turn = turns.begin(chat: "42", key: "42", clientTurn: nil, stream: nil)
+        for index in 1...LiveTurn.maxEvents {
+            turn.emit(tool("step-\(index)"))
+        }
+        turn.emit(["progress": ["type": "tool_progress", "id": "last", "status": "started"]])
+        turn.emit(["progress": ["type": "tool_progress", "id": "last", "status": "done"]])
+        turn.finish(["reply": "ok"], state: .done)
+        turn.markPosted()
+        XCTAssertEqual(turn.storedEvents.count, LiveTurn.maxEvents)
+        XCTAssertEqual(turn.storedEvents.first?.sequence, 2)
+        XCTAssertEqual(turn.storedEvents.last?.sequence, LiveTurn.maxEvents + 2)
+        clock = clock.addingTimeInterval(LiveTurns.kept + 1)
+        let retained = try XCTUnwrap(turns.turn(turn.id))
+        XCTAssertTrue(retained.storedEvents.isEmpty)
+        XCTAssertEqual(retained.delivery, .message)
     }
 
     func testAQueuedTurnSaysSoOnAttach() {

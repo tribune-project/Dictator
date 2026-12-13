@@ -47,6 +47,31 @@ final class MediaWorkerTests: XCTestCase {
         XCTAssertEqual((viaWorker["labels"] as? [String])?.count, (here["labels"] as? [String])?.count)
     }
 
+    func testStagedImagesAreRemovedAfterFailedAndSuccessfulReads() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let local = MediaWorker(executable: Self.cli, directory: directory)
+        defer { local.stop() }
+        var options = MediaAnalyzer.Options()
+        options.text = false
+        options.labels = 0
+        options.details = false
+
+        let invalid = try XCTUnwrap(local.image(Data("not an image".utf8), options: options))
+        XCTAssertNil(invalid)
+        let pid = try XCTUnwrap(local.processIdentifier)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), [])
+
+        let image = MediaToolsTests.textImage(["Sample"])
+        let size = try XCTUnwrap(MediaAnalyzer.pixelSize(data: image))
+        let reply = try XCTUnwrap(local.image(image, options: options))
+        let result = try XCTUnwrap(reply)
+        XCTAssertEqual(result["width"] as? Int, size.width)
+        XCTAssertEqual(result["height"] as? Int, size.height)
+        XCTAssertEqual(local.processIdentifier, pid)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), [])
+    }
+
     func testTheWorkerQuitsWhenIdleAndAKilledWorkerIsReplaced() throws {
         let image = MediaToolsTests.textImage(["Hello"])
         XCTAssertNotNil(MediaAnalyzer.analyze(data: image, options: .frame, worker: worker))
@@ -78,6 +103,18 @@ final class MediaWorkerTests: XCTestCase {
         let result = MediaAnalyzer.analyze(data: MediaToolsTests.textImage(["Local"]), options: .frame, worker: local)
         XCTAssertEqual(result?["text"] as? String, "Local")
         XCTAssertNil(local.processIdentifier)
+    }
+
+    func testImageAttachmentKeepsTheBriefWithoutTheFullAnalysis() throws {
+        for (image, expected) in [(MediaToolsTests.textImage(["Invoice 4821", "Total 129.50 EUR"]), "4821"),
+                                  (MediaToolsTests.qrImage("brief-fixture"), "codes: brief-fixture")] {
+            let full = try XCTUnwrap(worker.image(image, options: .brief) ?? nil)
+            let summary = try XCTUnwrap(worker.image(image, options: .attachment) ?? nil)
+            XCTAssertTrue(MediaAnalyzer.brief(full).contains(expected))
+            XCTAssertEqual(MediaAnalyzer.brief(summary), MediaAnalyzer.brief(full))
+            XCTAssertNotNil(full["colors"])
+            XCTAssertNil(summary["colors"])
+        }
     }
 
     func testRepliesStayValidJSON() {

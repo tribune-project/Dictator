@@ -101,8 +101,8 @@ final class ChatGPTSocketTests: XCTestCase {
         ]
     }
 
-    func completion(_ proxy: ProxyServer, _ text: String) -> (head: String, body: String) {
-        let body = "{\"model\":\"gpt-6.1-sol\",\"stream\":true,\"prompt_cache_key\":\"\(text)\",\"messages\":[{\"role\":\"system\",\"content\":\"be brief\"},{\"role\":\"user\",\"content\":\"\(text)\"}]}"
+    func completion(_ proxy: ProxyServer, _ text: String, cacheKey: String? = nil) -> (head: String, body: String) {
+        let body = "{\"model\":\"gpt-6.1-sol\",\"stream\":true,\"prompt_cache_key\":\"\(cacheKey ?? text)\",\"messages\":[{\"role\":\"system\",\"content\":\"be brief\"},{\"role\":\"user\",\"content\":\"\(text)\"}]}"
         return exchange("POST /llm/v1/chat/completions HTTP/1.1\r\nAuthorization: Bearer vm-placeholder\r\nContent-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)", serve: proxy.serve)
     }
 
@@ -123,6 +123,21 @@ final class ChatGPTSocketTests: XCTestCase {
         XCTAssertTrue("\(sent["input"] ?? "")".contains("ping again"))
     }
 
+    func testChatGPTSignInPreservesInlineContextOverWebSocket() throws {
+        server = try FakeResponsesServer { _ in ChatGPTSocketTests.answer("pong") }
+        setenv("AGENT_HARNESS_CHATGPT_BASE", "http://127.0.0.1:\(server.port)/v1", 1)
+        let body = #"{"model":"gpt-6.1-sol","stream":true,"messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"First turn"},{"role":"system","content":"Continue with this context."},{"role":"user","content":"Next turn"}]}"#
+        let result = exchange("POST /llm/v1/chat/completions HTTP/1.1\r\nAuthorization: Bearer vm-placeholder\r\nContent-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)", serve: makeProxy().serve)
+        XCTAssertTrue(result.head.hasPrefix("HTTP/1.1 200"), result.body)
+        XCTAssertTrue(result.body.contains("pong") && result.body.hasSuffix("data: [DONE]\n\n"), result.body)
+        let sent = try XCTUnwrap(server.requests.last)
+        XCTAssertEqual(sent["type"] as? String, "response.create")
+        XCTAssertEqual(sent["instructions"] as? String, "Be brief.")
+        let input = try XCTUnwrap(sent["input"] as? [[String: Any]])
+        XCTAssertEqual(input.compactMap { $0["role"] as? String }, ["user", "developer", "user"])
+        XCTAssertEqual((input.dropFirst().first?["content"] as? [[String: String]])?.first?["text"], "Continue with this context.")
+    }
+
     func testAConnectionTheServerClosedIsReplacedWithoutGivingUpOnWebSockets() throws {
         server = try FakeResponsesServer { _ in ChatGPTSocketTests.answer("pong") }
         server.closeAfterAnswer = true
@@ -134,6 +149,35 @@ final class ChatGPTSocketTests: XCTestCase {
         XCTAssertTrue(second.body.contains("pong"), second.body)
         XCTAssertFalse(proxy.chatGPTSockets.isPaused, "an idle connection the server closed is normal, not a reason to stop using WebSockets")
         XCTAssertEqual(server.requests.count, 2, "both answers came over a WebSocket")
+    }
+
+    func testABrokenAnswerDoesNotBlockADifferentRequestWithTheSamePromptCacheKey() throws {
+        server = try FakeResponsesServer { request in
+            let input = request["input"] as? [[String: Any]] ?? []
+            let content = input.last?["content"] as? [[String: String]]
+            let text = content?.first?["text"]
+            if text == "interrupted" {
+                return [
+                    ["type": "response.created", "response": ["id": "r1"]],
+                    ["type": "response.output_text.delta", "item_id": "m1", "delta": "partial"],
+                ]
+            }
+            return ChatGPTSocketTests.answer("pong")
+        }
+        server.closeAfterAnswer = true
+        setenv("AGENT_HARNESS_CHATGPT_BASE", "http://127.0.0.1:\(server.port)/v1", 1)
+        let proxy = makeProxy()
+        let first = completion(proxy, "interrupted", cacheKey: "shared")
+        XCTAssertTrue(first.body.contains("partial") && first.body.contains("\"error\""), first.body)
+
+        let retry = completion(proxy, "interrupted", cacheKey: "shared")
+        XCTAssertTrue(retry.head.hasPrefix("HTTP/1.1 504"), retry.head)
+        XCTAssertEqual(server.requests.count, 1, "the retry must not reach the server")
+
+        let other = completion(proxy, "different question", cacheKey: "shared")
+        XCTAssertTrue(other.head.hasPrefix("HTTP/1.1 200"), other.head)
+        XCTAssertTrue(other.body.contains("pong"), other.body)
+        XCTAssertEqual(server.requests.count, 2)
     }
 
     func testRefusalsFallBackToHTTPAndOnlyARunOfThemPausesTheWebSocket() throws {

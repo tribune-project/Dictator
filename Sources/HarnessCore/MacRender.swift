@@ -206,8 +206,12 @@ print("HARNESS_DONE", flush=True)
             let approved = approvedScripts.contains(digest)
             condition.unlock()
             if !approved {
-                let preview = String(decoding: data.prefix(500), as: UTF8.self)
-                guard confirm(MacConfirmation(script: "macrender", title: CoreL10n.tr("macRender.run.a.blender.script.on.your.mac"), text: CoreL10n.tr("macRender.the.agent.wants.blender.on.this.mac.to", CoreL10n.argument(name), CoreL10n.argument(options.summary), CoreL10n.argument(preview)))) else {
+                guard let source = String(data: data, encoding: .utf8) else {
+                    return .failure(HarnessFailure(CoreL10n.message("macRender.utf8")))
+                }
+                let settings = try? JSONSerialization.data(withJSONObject: options.json, options: [.sortedKeys])
+                let details = settings.map { String(decoding: $0, as: UTF8.self) } ?? options.summary
+                guard confirm(MacConfirmation(script: "macrender", title: CoreL10n.tr("macRender.run.a.blender.script.on.your.mac"), text: CoreL10n.tr("macRender.the.agent.wants.blender.on.this.mac.to", CoreL10n.argument(name), CoreL10n.argument(details), CoreL10n.argument(source)), remembers: false)) else {
                     journal.log("render", "\(name) declined by the user")
                     return .failure(HarnessFailure("the user declined running \(name) on the Mac"))
                 }
@@ -295,10 +299,18 @@ print("HARNESS_DONE", flush=True)
         let text = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
         outcome.device = text.components(separatedBy: "\n").first { $0.hasPrefix("HARNESS_DEVICE: ") }.map { String($0.dropFirst("HARNESS_DEVICE: ".count)) }
         let extensions = format == "jpg" ? ["jpg", "jpeg"] : [format]
-        let output = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil))?.first { $0.lastPathComponent.hasPrefix("render") && extensions.contains($0.pathExtension.lowercased()) }
-        if let output, text.contains("HARNESS_DONE") {
+        let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+        let images = files.lazy.filter { $0.lastPathComponent.hasPrefix("render") && extensions.contains($0.pathExtension.lowercased()) }
+        if let output = images.first, text.contains("HARNESS_DONE") {
             outcome.output = output
             return
+        }
+        if !process.isRunning, process.terminationStatus != 0 {
+            let partials = images.filter { $0.deletingPathExtension().lastPathComponent == "render" }
+            if partials.count == 1, let image = partials.first,
+               (try? image.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
+                try? FileManager.default.removeItem(at: image)
+            }
         }
         let reported = text.components(separatedBy: "\n").first { $0.contains("HARNESS_ERROR: ") }.map { String($0[$0.range(of: "HARNESS_ERROR: ")!.upperBound...]) }
         let tail = text.components(separatedBy: "\n").filter { !$0.isEmpty }.suffix(12).joined(separator: "\n")

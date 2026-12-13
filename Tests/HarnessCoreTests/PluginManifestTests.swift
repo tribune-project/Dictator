@@ -40,6 +40,19 @@ final class PluginManifestTests: XCTestCase {
         XCTAssertNil(manifest.integration)
     }
 
+    func testACommandWithQuotedArgumentsSurvivesExportAndImport() throws {
+        func command(_ line: String) throws -> [String] {
+            return try PluginManifest.parse("---\nid: tool\nname: Tool\nkind: mcp\ncommand: \(line)\n---\nRun it.").get().command
+        }
+        XCTAssertEqual(try command(#""/Applications/My Tool/server" --root "/Users/me/My Docs""#), ["/Applications/My Tool/server", "--root", "/Users/me/My Docs"], "the quotes belong to the first and the last argument, not to the line")
+        XCTAssertEqual(try command(#""npx -y some-mcp-server""#), ["npx", "-y", "some-mcp-server"], "a whole line in quotes is still read as the line")
+        XCTAssertEqual(try command(#"'uvx "blender mcp"'"#), ["uvx", "blender mcp"])
+        for arguments in [["/Applications/My Tool/server"], ["/Applications/My Tool/server", "--root", "/Users/me/My Docs"], ["uvx", "blender mcp", "--port", "1"], ["npx", "-y", "server"]] {
+            let manifest = PluginManifest(id: "tool", name: "Tool", summary: "", kind: .mcp, command: arguments, guide: "Run it.")
+            XCTAssertEqual(try PluginManifest.parse(manifest.markdown).get().command, arguments, "exported as: \(manifest.markdown.components(separatedBy: "\n").first { $0.hasPrefix("command:") } ?? "")")
+        }
+    }
+
     func testRejectsBrokenFiles() {
         XCTAssertThrowsError(try PluginManifest.parse("# no front matter").get())
         XCTAssertThrowsError(try PluginManifest.parse("---\nid: Bad Id\nname: x\n---\nguide").get())
@@ -54,6 +67,19 @@ final class PluginManifestTests: XCTestCase {
         let manifest = PluginManifest(id: "md", name: "MD", summary: "", setup: "cat <<'EOF'\n```\nEOF", guide: "Guide")
         XCTAssertTrue(manifest.markdown.contains("````bash setup"))
         XCTAssertEqual(try PluginManifest.parse(manifest.markdown).get(), manifest)
+    }
+
+    func testSetupUsesOnlyLinesAfterTheFrontMatter() throws {
+        let header = "---\nid: sample\nname: Sample\n---\n"
+        for prefix in ["", "## Setup\n\n"] {
+            let text = header + prefix + "```bash setup\nprepare\n```\nGuide"
+            let manifest = try PluginManifest.parse(text.replacingOccurrences(of: "\n", with: "\r\n")).get()
+            XCTAssertEqual(manifest.setup, "prepare")
+            XCTAssertEqual(manifest.guide, "Guide")
+        }
+        let unfinished = try PluginManifest.parse(header + "Guide\n```bash setup\nprepare").get()
+        XCTAssertEqual(unfinished.guide, "Guide")
+        XCTAssertEqual(unfinished.setup, "prepare")
     }
 
     func testBundledPluginsAllLoad() throws {
@@ -119,6 +145,31 @@ final class PluginManifestTests: XCTestCase {
         XCTAssertTrue(integrations.remove("coda"))
         XCTAssertNil(integrations.find("coda"))
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("plugins/coda.md").path))
+    }
+
+    func testPresetLookupKeepsCatalogPriorityAndReadsUpdatedLocalFiles() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let plugins = root.appendingPathComponent("plugins")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: plugins, withIntermediateDirectories: true)
+        func write(_ id: String, command: String) throws {
+            let text = "---\nid: \(id)\nname: Fixture\nkind: mcp\ncommand: \(command)\n---\nGuide."
+            try text.write(to: plugins.appendingPathComponent("\(id).md"), atomically: true, encoding: .utf8)
+        }
+        let servers = MacMCPServers(url: root.appendingPathComponent("mcp.json"), journal: Journal(url: nil))
+        for id in ["blender", "notion", "sample"] {
+            try write(id, command: "local")
+        }
+        XCTAssertEqual(servers.availablePreset(id: "blender"), MacMCPServers.presets.first { $0.id == "blender" })
+        XCTAssertEqual(servers.availablePreset(id: "notion"), RemoteMCPApp.catalog.first { $0.id == "notion" }?.server)
+        XCTAssertEqual(servers.availablePreset(id: "sample")?.command, "local")
+        XCTAssertNil(servers.availablePreset(id: "absent"))
+        try write("sample", command: "updated")
+        XCTAssertEqual(servers.availablePreset(id: "sample")?.command, "updated")
+        let all = servers.availablePresets
+        for id in ["blender", "notion", "sample"] {
+            XCTAssertEqual(all.filter { $0.id == id }, [try XCTUnwrap(servers.availablePreset(id: id))])
+        }
     }
 
     func testInstalledPluginCommandsUseManifestOrderAndCurrentInstallState() throws {

@@ -23,35 +23,36 @@ extension HarnessPlugins {
 
     static var modelScript: String {
         let copies = MemoryModels.files.map { file in
-            let target = "\(modelRoot)/\(file.path)"
+            let target = "$model_stage/models/\(file.path)"
             return """
-            curl -fsS --max-time 900 \(GuestScripts.guestProxyURL)/harness/models/files/\(file.path) -o \(target).part >>"$LOG" 2>&1 || fail "the search models didn't copy into the VM"
-            echo "\(file.sha256)  \(target).part" | sha256sum -c --status || fail "the search models changed on the way into the VM"
-            mv -f \(target).part \(target)
+            if [ "$state" = ready ]; then
+              curl -fsS --max-time 900 \(GuestScripts.guestProxyURL)/harness/models/files/\(file.path) -o "\(target)" >>"$LOG" 2>&1 || fail "the search models didn't copy into the VM"
+            else
+              curl -fsSL --retry 3 --connect-timeout 20 --max-time 900 \(GuestScripts.shellQuote(file.upstream)) -o "\(target)" >>"$LOG" 2>&1 || fail "the search models couldn't be downloaded from Telegram or huggingface.co: no answer"
+            fi
+            echo "\(file.sha256)  \(target)" | sha256sum -c --status || fail "the search models changed on the way into the VM"
             """
         }.joined(separator: "\n")
         return """
-        offline=""
         state=""
         for attempt in $(seq 1 1800); do
           state=$(curl -fsS --max-time 5 \(GuestScripts.guestProxyURL)/harness/models/status 2>/dev/null) || { state=""; break; }
           case "$state" in ready|failed*) break ;; esac
           sleep 2
         done
-        case "$state" in
-        ready)
-        rm -rf \(modelRoot) \(rerankerCache)/\(MemoryModels.reranker)
-        mkdir -p \(Set(MemoryModels.files.map(\.model)).sorted().map { "\(modelRoot)/\($0)" }.joined(separator: " ")) \(rerankerCache)
+        case "$state" in failed*) fail "${state#failed }" ;; esac
+        prepare_memory_models() (
+        model_stage=$(mktemp -d /var/lib/harness/memory-models.XXXXXXXX) || fail "work folder"
+        trap 'rm -rf "$model_stage"' EXIT
+        mkdir -p \(Set(MemoryModels.files.map(\.model)).sorted().map { "\"$model_stage/models/\($0)\"" }.joined(separator: " ")) "$model_stage/flashrank" || fail "work folder"
         \(copies)
-        python3 -m zipfile -e \(modelRoot)/\(MemoryModels.reranker)/\(MemoryModels.rerankerArchive) \(rerankerCache)/ >>"$LOG" 2>&1 || fail "the reranker didn't unpack"
-        rm -rf \(rerankerCache)/__MACOSX \(modelRoot)/\(MemoryModels.reranker)
-        chown -R hindsight \(modelRoot) \(rerankerCache)
-        offline=1
-        ;;
-        failed*)
-        fail "${state#failed }"
-        ;;
-        esac
+        python3 -m zipfile -e "$model_stage/models/\(MemoryModels.reranker)/\(MemoryModels.rerankerArchive)" "$model_stage/flashrank" >>"$LOG" 2>&1 || fail "the reranker didn't unpack"
+        rm -rf "$model_stage/flashrank/__MACOSX" "$model_stage/models/\(MemoryModels.reranker)"
+        chown -R hindsight "$model_stage/models" "$model_stage/flashrank" || fail "work folder"
+        rm -rf \(modelRoot) \(rerankerCache) || fail "work folder"
+        mv -T "$model_stage/models" \(modelRoot) && mv -T "$model_stage/flashrank" \(rerankerCache) || fail "work folder"
+        )
+        prepare_memory_models || exit $?
         """
     }
     static let memoryReranker = "ms-marco-MultiBERT-L-12"
@@ -91,7 +92,8 @@ extension HarnessPlugins {
     rm -f /run/harness-hindsight-env.new
     if [ -x /opt/harness-hindsight/bin/python ] && ! grep -qx \(GuestScripts.shellQuote(memoryEmbeddingFilePair)) /etc/harness-hindsight/env; then
     (
-    if runuser -u hindsight -- env HF_HOME=/var/lib/harness-hindsight/hf HF_HUB_DISABLE_TELEMETRY=1 timeout 900 /opt/harness-hindsight/bin/python -c 'import sys; from huggingface_hub import hf_hub_download; hf_hub_download(sys.argv[1], sys.argv[2])' \(GuestScripts.shellQuote(memoryEmbedding)) \(GuestScripts.shellQuote(memoryEmbeddingFile)); then
+    if env HF_HOME=/var/lib/harness-hindsight/hf HF_HUB_DISABLE_TELEMETRY=1 timeout 900 /opt/harness-hindsight/bin/python -c 'import sys; from huggingface_hub import hf_hub_download; hf_hub_download(sys.argv[1], sys.argv[2])' \(GuestScripts.shellQuote(memoryEmbedding)) \(GuestScripts.shellQuote(memoryEmbeddingFile)); then
+    chown -R hindsight /var/lib/harness-hindsight/hf 2>/dev/null || true
     grep -v "^HINDSIGHT_API_EMBEDDINGS_ONNX_FILE=" /etc/harness-hindsight/env > /run/harness-hindsight-env.q || true
     echo \(GuestScripts.shellQuote(memoryEmbeddingFilePair)) >> /run/harness-hindsight-env.q
     install -m 640 -o root -g hindsight /run/harness-hindsight-env.q /etc/harness-hindsight/env
@@ -186,6 +188,9 @@ extension HarnessPlugins {
             apt-get install -y --no-install-recommends postgresql postgresql-contrib python3-venv socat openssl curl >>"$LOG" 2>&1 || fail "packages"
             pgversion=$(ls /usr/lib/postgresql | sort -n | tail -n 1)
             apt-get install -y --no-install-recommends "postgresql-$pgversion-pgvector" >>"$LOG" 2>&1 || fail "pgvector"
+            command -v nft >/dev/null 2>&1 || apt-get install -y --no-install-recommends nftables >>"$LOG" 2>&1 || true
+            \(EgressGuest.serviceInstallScript)
+            \(EgressGuest.serviceApplyCommand) >>"$LOG" 2>&1 || fail "service guard"
             systemctl enable --now postgresql >>"$LOG" 2>&1 || fail "postgresql"
             id hindsight >/dev/null 2>&1 || useradd --system --home-dir /var/lib/harness-hindsight --create-home --shell /usr/sbin/nologin hindsight >>"$LOG" 2>&1 || fail "user"
             mkdir -p /etc/harness-hindsight /var/lib/harness-hindsight
@@ -202,18 +207,22 @@ extension HarnessPlugins {
             report "plugin memory: installing Hindsight"
             rm -rf /opt/harness-hindsight
             python3 -m venv /opt/harness-hindsight >>"$LOG" 2>&1 || fail "venv"
+            uvwork=/var/lib/harness/hindsight-install
+            mkdir -p /var/lib/harness
+            rm -rf "$uvwork"
+            install -d -m 700 -o root -g root "$uvwork" || fail "work folder"
             uv=$(command -v uv || true)
-            if [ -z "$uv" ] && python3 -m venv /tmp/harness-uv >>"$LOG" 2>&1 && /tmp/harness-uv/bin/pip install --no-cache-dir --disable-pip-version-check uv >>"$LOG" 2>&1; then uv=/tmp/harness-uv/bin/uv; fi
+            if [ -z "$uv" ] && python3 -m venv "$uvwork/venv" >>"$LOG" 2>&1 && "$uvwork/venv/bin/pip" install --no-cache-dir --disable-pip-version-check uv >>"$LOG" 2>&1; then uv="$uvwork/venv/bin/uv"; fi
             if [ -n "$uv" ]; then
               installed=0
               for attempt in 1 2 3; do
-                UV_HTTP_TIMEOUT=30 UV_CACHE_DIR=/tmp/harness-uv-cache "$uv" pip install --python /opt/harness-hindsight/bin/python --compile-bytecode \(GuestScripts.shellQuote(hindsightPackage)) flashrank \(hindsightPins.map(GuestScripts.shellQuote).joined(separator: " ")) >>"$LOG" 2>&1 &
+                UV_HTTP_TIMEOUT=30 UV_CACHE_DIR="$uvwork/cache" "$uv" pip install --python /opt/harness-hindsight/bin/python --compile-bytecode \(GuestScripts.shellQuote(hindsightPackage)) flashrank \(hindsightPins.map(GuestScripts.shellQuote).joined(separator: " ")) >>"$LOG" 2>&1 &
                 job=$!
                 last=-1
                 quiet=0
                 while kill -0 "$job" 2>/dev/null; do
                   sleep 3
-                  cache=$(du -sb /tmp/harness-uv-cache 2>/dev/null | cut -f1)
+                  cache=$(du -sb "$uvwork/cache" 2>/dev/null | cut -f1)
                   venv=$(du -sb /opt/harness-hindsight 2>/dev/null | cut -f1)
                   size=$((${cache:-0} + ${venv:-0}))
                   if [ "$size" != "$last" ]; then
@@ -235,14 +244,14 @@ extension HarnessPlugins {
             else
               /opt/harness-hindsight/bin/pip install --no-cache-dir --disable-pip-version-check \(GuestScripts.shellQuote(hindsightPackage)) flashrank \(hindsightPins.map(GuestScripts.shellQuote).joined(separator: " ")) >>"$LOG" 2>&1 || fail "pip install hindsight"
             fi
-            rm -rf /tmp/harness-uv /tmp/harness-uv-cache
+            rm -rf "$uvwork"
             [ -x /opt/harness-hindsight/bin/hindsight-api ] || fail "hindsight-api is missing"
             chmod -R a+rX /opt/harness-hindsight
             report "plugin memory: downloading the search models"
             \(modelScript)
             {
             printf 'HINDSIGHT_API_DATABASE_URL=postgresql://hindsight:%s@127.0.0.1:5432/hindsight\\n' "$password"
-            [ -n "$offline" ] && printf '%s\\n' \(offlineEnvironment.map(GuestScripts.shellQuote).joined(separator: " "))
+            printf '%s\\n' \(offlineEnvironment.map(GuestScripts.shellQuote).joined(separator: " "))
             cat <<'HARNESS_ENV'
             \(memoryEnvironment.joined(separator: "\n"))
             HARNESS_ENV
@@ -259,9 +268,7 @@ extension HarnessPlugins {
             systemctl enable harness-hindsight.service harness-hindsight-listener.service >>"$LOG" 2>&1 || fail "enable services"
             systemctl restart harness-hindsight.service
             ready=0
-            limit=300
-            [ -n "$offline" ] && limit=\(Int(offlineStartWait / 2))
-            for attempt in $(seq 1 "$limit"); do
+            for attempt in $(seq 1 \(Int(offlineStartWait / 2))); do
               if curl -fsS --max-time 2 http://127.0.0.1:\(memoryPort)/health/ready >/dev/null 2>&1; then ready=1; break; fi
               sleep 2
             done
@@ -273,13 +280,13 @@ extension HarnessPlugins {
             systemctl stop harness-hindsight.service
             report "plugin memory: ready with Hindsight $(/opt/harness-hindsight/bin/pip show hindsight-api-slim 2>/dev/null | sed -n 's/^Version: //p')"
             """,
-            previousSignatures: ["c54147ab6f661da7", "898c4f3308bd5d41", "dca8aca97f68d873"],
+            previousSignatures: ["d2046e55feb4af11", "c54147ab6f661da7", "898c4f3308bd5d41", "dca8aca97f68d873", "48065d2f32bcf784"],
             aptFirst: """
             report "plugin memory: installing the database"
             apt-get install -y --no-install-recommends postgresql postgresql-contrib python3-venv socat openssl curl >>"$LOG" 2>&1 && apt-get install -y --no-install-recommends "postgresql-$(ls /usr/lib/postgresql | sort -n | tail -n 1)-pgvector" >>"$LOG" 2>&1
             """,
             failureLog: "/var/log/harness-hindsight/hindsight.log",
-            startsRunning: "systemctl start harness-hindsight.service harness-hindsight-listener.service"
+            startsRunning: "\(EgressGuest.serviceApplyCommand) && systemctl start harness-hindsight.service harness-hindsight-listener.service"
         )
     }
 }
@@ -366,12 +373,14 @@ public final class DeepMemory {
         var recalls: [Double]?
     }
 
+    let bankName: String
     private let connect: () throws -> Int32
     private let journal: Journal
     private let stateURL: URL?
     private let lock = NSLock()
     private let syncQueue = DispatchQueue(label: "deep-memory.sync", qos: .utility)
     private var state = State()
+    private var needsSave = false
     private var slowRecalls = 0
     private var recentRecalls: [TimeInterval] = []
     private var recallPausedUntil: Date?
@@ -382,12 +391,14 @@ public final class DeepMemory {
     private var syncing = false
     private var checkedBank = false
     private var checkedFailuresAt: Date?
+    private var sweptWebhooksAt: Date?
     public var redact: (String) -> String = { $0 }
     public var isEnabled: () -> Bool = { true }
     public var readLog: (Int) -> Result<String, HarnessFailure> = { _ in .failure(HarnessFailure("the log is not available")) }
     public var onChange: (() -> Void)?
 
-    public init(stateURL: URL?, journal: Journal, connect: @escaping () throws -> Int32) {
+    public init(stateURL: URL?, journal: Journal, bank: String = DeepMemory.bank, connect: @escaping () throws -> Int32) {
+        self.bankName = bank
         self.stateURL = stateURL
         self.journal = journal
         self.connect = connect
@@ -398,6 +409,15 @@ public final class DeepMemory {
         recallRunner = { [weak self] text in
             self?.recall(text, budget: "low", maxTokens: 600, timeout: DeepMemory.recallTimeout) ?? .failure(HarnessFailure("deep memory isn't running"))
         }
+    }
+
+    func scoped(to account: String, directory: URL) -> DeepMemory {
+        let url = directory.appendingPathComponent("deep-memory.json")
+        let result = DeepMemory(stateURL: url, journal: journal, bank: "telegram-user-" + account, connect: connect)
+        if isPaused, !FileManager.default.fileExists(atPath: url.path) { result.setPaused(true) }
+        result.isEnabled = isEnabled
+        result.redact = redact
+        return result
     }
 
     public var isInstalled: Bool {
@@ -428,7 +448,7 @@ public final class DeepMemory {
         do {
             fd = try connect()
         } catch {
-            return .failure(HarnessFailure("deep memory isn't running"))
+            return .failure(HarnessFailure(error is HarnessError ? HarnessMessage.text(error) : "deep memory isn't running"))
         }
         defer { close(fd) }
         let seconds = max(Int(timeout), 0)
@@ -460,7 +480,7 @@ public final class DeepMemory {
     public func diagnostics(logLines: Int) -> [String: Any] {
         var reply: [String: Any] = [:]
         for status in ["pending", "failed"] {
-            switch request("GET", DeepMemory.bankPath("/operations?status=\(status)&limit=20"), timeout: 10) {
+            switch request("GET", bankPath("/operations?status=\(status)&limit=20"), timeout: 10) {
             case let .success(object):
                 reply[status] = object["operations"] ?? object
             case let .failure(error):
@@ -476,8 +496,8 @@ public final class DeepMemory {
         return reply
     }
 
-    static func bankPath(_ suffix: String = "") -> String {
-        return "/v1/default/banks/\(bank)" + suffix
+    private func bankPath(_ suffix: String = "") -> String {
+        return "/v1/default/banks/\(bankName)" + suffix
     }
 
     public var isRunning: Bool {
@@ -515,18 +535,18 @@ public final class DeepMemory {
             return .success([])
         }
         let body: [String: Any] = ["query": trimmed, "budget": budget, "max_tokens": maxTokens, "types": ["observation", "world", "experience"], "query_timestamp": ISO8601DateFormatter().string(from: Date())]
-        return request("POST", DeepMemory.bankPath("/memories/recall"), body, timeout: timeout).map(DeepMemory.facts(from:))
+        return request("POST", bankPath("/memories/recall"), body, timeout: timeout).map(DeepMemory.facts(from:))
     }
 
     public func recallTrace(_ query: String, options: [String: Any], timeout: TimeInterval = 30) -> Result<[String: Any], HarnessFailure> {
         var body: [String: Any] = ["query": String(query.prefix(1200)), "budget": "low", "max_tokens": 600, "types": ["observation", "world", "experience"], "trace": true]
         body.merge(options) { $1 }
-        return request("POST", DeepMemory.bankPath("/memories/recall"), body, timeout: timeout)
+        return request("POST", bankPath("/memories/recall"), body, timeout: timeout)
     }
 
     public func reflect(_ question: String, timeout: TimeInterval = 90) -> Result<String, HarnessFailure> {
         let body: [String: Any] = ["query": String(question.prefix(1200)), "budget": "low", "max_tokens": 1500]
-        return request("POST", DeepMemory.bankPath("/reflect"), body, timeout: timeout).flatMap { object in
+        return request("POST", bankPath("/reflect"), body, timeout: timeout).flatMap { object in
             guard let text = (object["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else {
                 return .failure(HarnessFailure("deep memory had nothing to say about that"))
             }
@@ -552,7 +572,7 @@ public final class DeepMemory {
     }
 
     public func pendingOperations() -> Int? {
-        guard case let .success(object) = request("GET", DeepMemory.bankPath("/operations?status=pending&limit=100"), timeout: 2) else {
+        guard case let .success(object) = request("GET", bankPath("/operations?status=pending&limit=100"), timeout: 2) else {
             return nil
         }
         return (object["operations"] as? [Any])?.count
@@ -652,7 +672,9 @@ public final class DeepMemory {
             return []
         }
         let seen = Set(known.map(UserMemory.normalized))
-        return found.filter { ($0.score ?? 1) >= DeepMemory.contextMinimumScore && !seen.contains(UserMemory.normalized($0.text)) }.prefix(6).map { fact in
+        return found.filter { fact in
+            (fact.score ?? 1) >= DeepMemory.contextMinimumScore && !seen.contains(UserMemory.normalized(fact.text)) && !UserMemory.isFailureObservation(fact.text)
+        }.prefix(6).map { fact in
             (fact.date.map { "- (\(DeepMemory.dayFormatter.string(from: $0))) " } ?? "- ") + fact.text
         }
     }
@@ -663,7 +685,7 @@ public final class DeepMemory {
         lock.unlock()
         let pending = memory.turns.filter { DeepMemory.retains(chat: $0.chat) && $0.date.timeIntervalSince1970 > (snapshot.turnsThrough ?? -Double.greatestFiniteMagnitude) }.count
         var status = DeepMemoryStatus(running: false, facts: 0, observations: 0, documents: 0, pendingOperations: 0, pendingTurns: pending, lastSync: snapshot.lastSync, lastError: snapshot.lastError)
-        guard snapshot.bankReady, case let .success(stats) = request("GET", DeepMemory.bankPath("/stats"), timeout: 4) else {
+        guard snapshot.bankReady, case let .success(stats) = request("GET", bankPath("/stats"), timeout: 4) else {
             status.running = isRunning
             return status
         }
@@ -677,7 +699,7 @@ public final class DeepMemory {
         status.documents = (stats["total_documents"] as? NSNumber)?.intValue ?? 0
         status.pendingOperations = (stats["pending_operations"] as? NSNumber)?.intValue ?? 0
         status.failedOperations = (stats["failed_operations"] as? NSNumber)?.intValue ?? 0
-        if status.failedOperations > 0, case let .success(failed) = request("GET", DeepMemory.bankPath("/operations?status=failed&limit=50"), timeout: 4) {
+        if status.failedOperations > 0, case let .success(failed) = request("GET", bankPath("/operations?status=failed&limit=50"), timeout: 4) {
             let retried = Set(snapshot.retried ?? [])
             let unresolved = (failed["operations"] as? [[String: Any]] ?? []).filter { operation in
                 operation["task_type"] as? String != "batch_retain" && !retried.contains(operation["id"] as? String ?? "")
@@ -691,7 +713,7 @@ public final class DeepMemory {
     }
 
     public func learned(limit: Int = 100) -> Result<[DeepFact], HarnessFailure> {
-        return request("GET", DeepMemory.bankPath("/memories/list?type=observation&limit=\(limit)"), timeout: 8).map { object in
+        return request("GET", bankPath("/memories/list?type=observation&limit=\(limit)"), timeout: 8).map { object in
             DeepMemory.facts(from: ["results": (object["items"] as? [[String: Any]] ?? []).map { item in
                 var copy = item
                 copy["type"] = item["fact_type"] ?? "observation"
@@ -716,7 +738,8 @@ public final class DeepMemory {
         var blocks: [String] = []
         var current = ""
         for turn in turns {
-            let block = "[\(formatter.string(from: turn.date))] User: \(redact(String(turn.user.prefix(3000))))\nAssistant: \(redact(String(turn.reply.prefix(1500))))\n\n"
+            let reply = turn.isTainted ? "" : "\nAssistant: \(redact(String(turn.reply.prefix(1500))))"
+            let block = "[\(formatter.string(from: turn.date))] User: \(redact(String(turn.user.prefix(3000))))\(reply)\n\n"
             if !current.isEmpty && current.count + block.count > maximumItemCharacters {
                 blocks.append(current)
                 current = ""
@@ -799,7 +822,7 @@ public final class DeepMemory {
             return nil
         }
         if ready {
-            switch request("GET", DeepMemory.bankPath("/stats"), timeout: 8) {
+            switch request("GET", bankPath("/stats"), timeout: 8) {
             case .success:
                 lock.lock()
                 checkedBank = true
@@ -815,7 +838,7 @@ public final class DeepMemory {
             }
         }
         let body: [String: Any] = ["name": "Telegram user", "mission": DeepMemory.mission, "retain_mission": DeepMemory.mission, "enable_observations": true]
-        if case let .failure(error) = request("PUT", DeepMemory.bankPath(), body, timeout: 30) {
+        if case let .failure(error) = request("PUT", bankPath(), body, timeout: 30) {
             return error
         }
         lock.lock()
@@ -827,11 +850,61 @@ public final class DeepMemory {
         return nil
     }
 
+    static let webhookSweepInterval: TimeInterval = 10 * 60
+    static let webhookPageSize = 100
+    static let webhookSweepPages = 10
+
+    static func webhookIDs(from object: [String: Any]) -> [String] {
+        return (object["items"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }.filter { UUID(uuidString: $0) != nil }
+    }
+
+    @discardableResult
+    func removeWebhooks(now: Date = Date()) -> Int {
+        lock.lock()
+        let recent = sweptWebhooksAt.map { now.timeIntervalSince($0) < DeepMemory.webhookSweepInterval } ?? false
+        if !recent {
+            sweptWebhooksAt = now
+        }
+        lock.unlock()
+        guard !recent else {
+            return 0
+        }
+        var removed = 0
+        for _ in 0 ..< DeepMemory.webhookSweepPages {
+            guard case let .success(object) = request("GET", bankPath("/webhooks?limit=\(DeepMemory.webhookPageSize)"), timeout: 10) else {
+                break
+            }
+            let ids = DeepMemory.webhookIDs(from: object)
+            guard !ids.isEmpty else {
+                break
+            }
+            var deleted = 0
+            for id in ids {
+                switch request("DELETE", bankPath("/webhooks/\(id)"), timeout: 10) {
+                case .success:
+                    deleted += 1
+                case let .failure(error) where error.message.contains("(404)"):
+                    deleted += 1
+                case .failure:
+                    break
+                }
+            }
+            removed += deleted
+            if deleted == 0 {
+                break
+            }
+        }
+        if removed > 0 {
+            journal.log("memory", "removed \(removed) webhook\(removed == 1 ? "" : "s") from deep memory; Dictator never uses them")
+        }
+        return removed
+    }
+
     func retain(_ items: [[String: Any]]) -> HarnessFailure? {
         guard !items.isEmpty else {
             return nil
         }
-        if case let .failure(error) = request("POST", DeepMemory.bankPath("/memories"), ["items": items, "async": true], timeout: 60) {
+        if case let .failure(error) = request("POST", bankPath("/memories"), ["items": items, "async": true], timeout: 60) {
             return error
         }
         return nil
@@ -844,7 +917,7 @@ public final class DeepMemory {
             checkedFailuresAt = Date()
         }
         lock.unlock()
-        guard !recent, case let .success(object) = request("GET", DeepMemory.bankPath("/operations?status=failed&limit=50"), timeout: 10) else {
+        guard !recent, case let .success(object) = request("GET", bankPath("/operations?status=failed&limit=50"), timeout: 10) else {
             return 0
         }
         lock.lock()
@@ -862,7 +935,7 @@ public final class DeepMemory {
             state.retried = Array(((state.retried ?? []) + [id]).suffix(200))
             saveLocked()
             lock.unlock()
-            if case .success = request("POST", DeepMemory.bankPath("/operations/\(id)/retry"), timeout: 10) {
+            if case .success = request("POST", bankPath("/operations/\(id)/retry"), timeout: 10) {
                 count += 1
             }
         }
@@ -878,6 +951,7 @@ public final class DeepMemory {
             result.failureMessage = error.message
             return result
         }
+        removeWebhooks()
         if retryCrashedRetains() > 0 {
             result.didWork = true
         }
@@ -935,7 +1009,7 @@ public final class DeepMemory {
         }
         let live = Set(items.map { String($0.id) })
         for id in knownFacts.keys where !live.contains(id) {
-            if case let .failure(error) = request("DELETE", DeepMemory.bankPath("/documents/fact-\(id)"), timeout: 20), !error.message.contains("(404)") {
+            if case let .failure(error) = request("DELETE", bankPath("/documents/fact-\(id)"), timeout: 20), !error.message.contains("(404)") {
                 result.failureMessage = error.message
                 break
             }
@@ -943,8 +1017,10 @@ public final class DeepMemory {
             result.didWork = true
         }
         lock.lock()
-        state.facts = knownFacts
-        saveLocked()
+        if needsSave || state.facts != knownFacts {
+            state.facts = knownFacts
+            saveLocked()
+        }
         lock.unlock()
         if let usage, usage.isEnabled {
             for (day, digest) in usage.digests(after: usageThrough) {
@@ -963,7 +1039,7 @@ public final class DeepMemory {
     }
 
     public func clear() -> HarnessFailure? {
-        if case let .failure(error) = request("DELETE", DeepMemory.bankPath(), timeout: 60), !error.message.contains("(404)") {
+        if case let .failure(error) = request("DELETE", bankPath(), timeout: 60), !error.message.contains("(404)") {
             return error
         }
         lock.lock()
@@ -983,6 +1059,8 @@ public final class DeepMemory {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         try? FileManager.default.createDirectory(at: stateURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? encoder.encode(state).write(to: stateURL, options: .atomic)
+        let written = (try? encoder.encode(state).write(to: stateURL, options: .atomic)) != nil
+        let permissionsSet = (try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: stateURL.path)) != nil
+        needsSave = !written || !permissionsSet
     }
 }

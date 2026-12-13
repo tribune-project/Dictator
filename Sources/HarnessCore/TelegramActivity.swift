@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 public struct TelegramActivityEntry: Decodable, Equatable, Sendable {
@@ -68,16 +69,73 @@ public enum TelegramActivityLog {
         return root.appendingPathComponent(fileName)
     }
 
+    private struct Prefix: Sendable {
+        let bytes: Int
+        let digest: SHA256Digest
+        let total: Int
+    }
+
+    public struct Reader: Sendable {
+        private var prefixes: [URL: Prefix] = [:]
+
+        public init() {}
+
+        public mutating func read(_ urls: [URL], limit: Int = shown) -> TelegramActivitySnapshot {
+            var next: [URL: Prefix] = [:]
+            let snapshots = urls.compactMap { url -> TelegramActivitySnapshot? in
+                guard let data = try? Data(contentsOf: url) else { return nil }
+                var hash = SHA256()
+                var hashed = 0
+                var verified: Prefix?
+                if let previous = prefixes[url], previous.bytes <= data.count {
+                    hashed = previous.bytes
+                    hash.update(data: data.prefix(hashed))
+                    let checkpoint = hash
+                    if checkpoint.finalize() == previous.digest {
+                        verified = previous
+                    }
+                }
+                let snapshot = parse(data, limit: limit, verified: verified)
+                if snapshot.total > limit, data.last == UInt8(ascii: "\n") {
+                    hash.update(data: data.dropFirst(hashed))
+                    next[url] = Prefix(bytes: data.count, digest: hash.finalize(), total: snapshot.total)
+                }
+                return snapshot
+            }
+            prefixes = next
+            return combine(snapshots, limit: limit)
+        }
+    }
+
     public static func parse(_ data: Data, limit: Int = shown) -> TelegramActivitySnapshot {
+        parse(data, limit: limit, verified: nil)
+    }
+
+    private static func parse(_ data: Data, limit: Int, verified: Prefix?) -> TelegramActivitySnapshot {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         var entries: [TelegramActivityEntry] = []
-        var total = 0
-        for line in data.split(separator: UInt8(ascii: "\n")).reversed() {
+        var total = verified?.total ?? 0
+        let prefixEnd = data.startIndex + (verified?.bytes ?? 0)
+        let newline = UInt8(ascii: "\n")
+        let separator = Data([newline])
+        var end = data.endIndex
+        while end > data.startIndex {
+            if data[end - 1] == newline {
+                end -= 1
+                continue
+            }
+            let start = data.range(of: separator, options: .backwards, in: data.startIndex ..< end)?.upperBound ?? data.startIndex
+            let line = data[start ..< end]
+            end = start
+            let counted = start < prefixEnd
+            if counted && entries.count >= limit {
+                break
+            }
             guard let entry = try? decoder.decode(TelegramActivityEntry.self, from: Data(line)) else {
                 continue
             }
-            total += 1
+            if !counted { total += 1 }
             if entries.count < limit {
                 entries.append(entry)
             }
@@ -93,7 +151,11 @@ public enum TelegramActivityLog {
     }
 
     public static func read(_ urls: [URL], limit: Int = shown) -> TelegramActivitySnapshot {
-        let snapshots = urls.map { read($0, limit: limit) }.filter { $0.total > 0 }
+        combine(urls.map { read($0, limit: limit) }, limit: limit)
+    }
+
+    private static func combine(_ sources: [TelegramActivitySnapshot], limit: Int) -> TelegramActivitySnapshot {
+        let snapshots = sources.filter { $0.total > 0 }
         guard snapshots.count > 1 else {
             return snapshots.first ?? .empty
         }

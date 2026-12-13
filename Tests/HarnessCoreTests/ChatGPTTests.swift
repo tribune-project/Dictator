@@ -78,6 +78,98 @@ final class ResponsesBridgeTests: XCTestCase {
         XCTAssertEqual((input.first?["content"] as? [[String: String]])?.first?["text"], "next context")
     }
 
+    func testChatGPTSignInPreservesInlineInstructionsAsDeveloperMessages() throws {
+        let marker = #"<folded-history ref="01234567890123456789" label="Earlier assistant message" />"#
+        let messages: [[String: Any]] = [
+            ["role": "system", "content": "Stable instructions"],
+            ["role": "system", "content": "Turn-specific context"],
+            ["role": "user", "content": "Find the note"],
+            ["role": "assistant", "tool_calls": [["id": "call_1", "function": ["name": "read", "arguments": "{}"]]]],
+            ["role": "tool", "tool_call_id": "call_1", "content": "Tool result"],
+            ["role": "system", "content": marker],
+            ["role": "developer", "content": "Existing developer instructions"],
+            ["role": "user", "content": "Continue"],
+        ]
+        let chat: [String: Any] = ["model": "m", "messages": messages]
+        let standard = ResponsesBridge.request(fromChat: chat)
+        let signedIn = ResponsesBridge.request(fromChat: chat, chatGPTSignIn: true)
+        XCTAssertEqual(signedIn["instructions"] as? String, "Stable instructions")
+        XCTAssertEqual(signedIn["prompt_cache_key"] as? String, standard["prompt_cache_key"] as? String)
+        let input = try XCTUnwrap(signedIn["input"] as? [[String: Any]])
+        var expected = try XCTUnwrap(standard["input"] as? [[String: Any]])
+        XCTAssertEqual(expected.compactMap { $0["role"] as? String }, ["system", "user", "system", "developer", "user"])
+        for index in expected.indices where expected[index]["role"] as? String == "system" {
+            expected[index]["role"] = "developer"
+        }
+        XCTAssertEqual(input as NSArray, expected as NSArray)
+    }
+
+    static func hermesSanitized(_ schema: Any) -> Any {
+        if let list = schema as? [Any] {
+            return list.map(hermesSanitized)
+        }
+        guard var object = schema as? [String: Any] else {
+            return schema
+        }
+        for (key, value) in object where key != "required" && key != "enum" {
+            object[key] = hermesSanitized(value)
+        }
+        if object["type"] as? String == "object" {
+            object["properties"] = object["properties"] as? [String: Any] ?? [String: Any]()
+            object["required"] = object["required"] as? [String] ?? []
+        }
+        return object
+    }
+
+    static func admits(_ schema: [String: Any], _ value: Any, strict: Bool) -> Bool {
+        guard schema["type"] as? String == "object" else {
+            return true
+        }
+        guard let object = value as? [String: Any] else {
+            return false
+        }
+        let properties = schema["properties"] as? [String: Any] ?? [:]
+        let open = strict ? false : (schema["additionalProperties"] as? Bool ?? true)
+        for (key, item) in object {
+            if let child = properties[key] as? [String: Any] {
+                if !admits(child, item, strict: strict) {
+                    return false
+                }
+            } else if !open {
+                return false
+            }
+        }
+        return true
+    }
+
+    func testWidgetStateWithDynamicKeysSurvivesTheResponsesRoute() throws {
+        let sendWidget = try XCTUnwrap(ToolCatalog.widgets.tools.first { $0["name"] as? String == "send_widget" })
+        let parameters = try XCTUnwrap(Self.hermesSanitized(sendWidget["inputSchema"] as Any) as? [String: Any])
+        let chat: [String: Any] = [
+            "model": "m",
+            "messages": [["role": "user", "content": "show the snapshot"]],
+            "tools": [["type": "function", "function": ["name": "mcp_widgets_send_widget", "description": sendWidget["description"] as? String ?? "", "parameters": parameters]]]
+        ]
+        let request = ResponsesBridge.request(fromChat: chat, chatGPTSignIn: true)
+        let namespace = try XCTUnwrap((request["tools"] as? [[String: Any]])?.first)
+        let function = try XCTUnwrap((namespace["tools"] as? [[String: Any]])?.first)
+        let strict = try XCTUnwrap(function["strict"] as? Bool, "the Responses API is strict when strict is left out, unlike chat completions")
+        XCTAssertFalse(strict)
+        let converted = try XCTUnwrap(function["parameters"] as? [String: Any])
+        let state = try XCTUnwrap((converted["properties"] as? [String: Any])?["state"] as? [String: Any])
+        XCTAssertEqual(state["additionalProperties"] as? Bool, true)
+        let arguments: [String: Any] = ["name": "cryptoguard-state-test", "caption": "Synthetic test", "width": 360, "height": 0, "state": ["snapshot_id": "TEST-001", "price": 48000, "rsi": 55, "source_time": "SYNTHETIC-T1", "status": "TEST MODE"]]
+        XCTAssertTrue(Self.admits(converted, arguments, strict: strict))
+        XCTAssertFalse(Self.admits(converted, arguments, strict: true), "a strict schema closes state, so the model could only send {}")
+        let body = try JSONSerialization.data(withJSONObject: arguments)
+        XCTAssertEqual((ToolArguments(body).object["state"] as? [String: Any])?.keys.sorted(), ["price", "rsi", "snapshot_id", "source_time", "status"])
+
+        let preview = try XCTUnwrap(ToolCatalog.widgets.tools.first { $0["name"] as? String == "preview_widget" })
+        XCTAssertEqual((((preview["inputSchema"] as? [String: Any])?["properties"] as? [String: Any])?["state"] as? [String: Any])?["additionalProperties"] as? Bool, true)
+        let explicit = ResponsesBridge.request(fromChat: ["model": "m", "messages": [], "tools": [["function": ["name": "closed", "strict": true, "parameters": ["type": "object", "properties": [String: Any](), "required": [String](), "additionalProperties": false]]]]])
+        XCTAssertEqual((((explicit["tools"] as? [[String: Any]])?.first?["tools"] as? [[String: Any]])?.first?["strict"] as? Bool), true)
+    }
+
     func testJSONResponseFormatMovesToText() {
         let request = ResponsesBridge.request(fromChat: ["model": "m", "messages": [["role": "user", "content": "hi"]], "response_format": ["type": "json_schema", "json_schema": ["name": "card", "schema": ["type": "object"]]]])
         let format = (request["text"] as? [String: Any])?["format"] as? [String: Any]
@@ -240,6 +332,111 @@ final class ResponsesBridgeTests: XCTestCase {
         }.joined()
         XCTAssertTrue(text.contains("\"error\""))
         XCTAssertTrue(text.hasSuffix("data: [DONE]\n\n"))
+    }
+
+    func testFinalizedTextRecoversOnlyMissingText() throws {
+        let complete = "Café à Paris"
+        let decomposed = "Cafe\u{301} à Paris"
+        let cases: [(label: String, received: String, final: String, expected: String)] = [
+            ("all text received", complete, complete, complete),
+            ("prefix received", "Café ", complete, complete),
+            ("no deltas", "", complete, complete),
+            ("split combining character", "Cafe", decomposed, decomposed),
+            ("inconsistent final text", "Goodbye", complete, "Goodbye"),
+        ]
+
+        for (label, received, final, expected) in cases {
+            var events = Data()
+            if !received.isEmpty {
+                events += Self.event(["type": "response.output_text.delta", "item_id": "msg_1", "content_index": 0, "delta": received])
+            }
+            let done = Self.event(["type": "response.output_text.done", "item_id": "msg_1", "content_index": 0, "text": final])
+            events += done + done
+            events += Self.event(["type": "response.completed", "response": ["status": "completed"]])
+            try assertTranslatedText(events, equals: expected, label: label)
+        }
+    }
+
+    func testFinalizedTextIsTrackedPerItemAndContentPart() throws {
+        var events = Self.event(["type": "response.output_text.delta", "item_id": "msg_1", "content_index": 0, "delta": "One"])
+        events += Self.event(["type": "response.output_text.done", "item_id": "msg_1", "content_index": 0, "text": "One "])
+        events += Self.event(["type": "response.output_text.delta", "item_id": "msg_1", "content_index": 1, "delta": "Two "])
+        events += Self.event(["type": "response.output_text.done", "item_id": "msg_1", "content_index": 1, "text": "Two "])
+        events += Self.event(["type": "response.output_text.done", "item_id": "msg_2", "content_index": 0, "text": "Three"])
+        events += Self.event(["type": "response.completed", "response": ["status": "completed"]])
+        try assertTranslatedText(events, equals: "One Two Three", label: "different items and content parts")
+    }
+
+    func testFinalizedTextDoesNotAppendEarlierPartsAfterLaterText() throws {
+        var events = Self.event(["type": "response.output_text.delta", "item_id": "msg_1", "output_index": 1, "content_index": 0, "delta": "One"])
+        events += Self.event(["type": "response.output_text.delta", "item_id": "msg_1", "output_index": 1, "content_index": 1, "delta": "Two"])
+        events += Self.event(["type": "response.output_text.done", "item_id": "msg_1", "output_index": 1, "content_index": 0, "text": "One plus"])
+        events += Self.event(["type": "response.output_text.done", "item_id": "msg_0", "output_index": 0, "content_index": 0, "text": "Earlier"])
+        events += Self.event(["type": "response.completed", "response": ["status": "completed"]])
+        try assertTranslatedText(events, equals: "OneTwo", label: "late final text")
+    }
+
+    func testFinalizedTextRespectsOutputLimitOnCompleteAndPendingEvents() throws {
+        let delta = Self.event(["type": "response.output_text.delta", "item_id": "msg_1", "content_index": 0, "delta": "Hi"])
+        let done = Self.event(["type": "response.output_text.done", "item_id": "msg_1", "content_index": 0, "text": "Hi 🌟!"])
+        let completed = Self.event(["type": "response.completed", "response": ["status": "completed"]])
+        try assertTranslatedText(delta + done + completed, equals: "Hi ", label: "complete event", outputLimit: 6, finishReason: "length")
+        try assertTranslatedText(delta + done.dropLast(2), equals: "Hi ", label: "pending event", outputLimit: 6, finishReason: "length")
+    }
+
+    private func assertTranslatedText(_ events: Data, equals expected: String, label: String, outputLimit: Int = 256_000,
+                                      finishReason: String = "stop") throws {
+        for streaming in [true, false] {
+            let translator = ResponsesStreamTranslator(streaming: streaming, model: "m", outputLimit: outputLimit)
+            translator.head(status: 200)
+            let emissions = translator.feed(events) + translator.finish()
+            let replies: [[String: Any]]
+            if streaming {
+                replies = Self.chunks(emissions)
+            } else {
+                guard emissions.count == 1, case let .respond(status, body)? = emissions.first else {
+                    return XCTFail("expected one completion")
+                }
+                XCTAssertEqual(status, 200)
+                replies = [try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])]
+            }
+            let choices = replies.compactMap { ($0["choices"] as? [[String: Any]])?.first }
+            let text = choices.compactMap { ($0[streaming ? "delta" : "message"] as? [String: Any])?["content"] as? String }.joined()
+            XCTAssertEqual(Array(text.utf8), Array(expected.utf8), "\(label), streaming=\(streaming)")
+            XCTAssertEqual(choices.last?["finish_reason"] as? String, finishReason)
+            XCTAssertEqual(translator.capped, finishReason == "length")
+        }
+    }
+
+    func testIncompleteResponsesKeepTheirFinishReason() throws {
+        for (reason, finishReason) in [("content_filter", "content_filter"), ("max_output_tokens", "length")] {
+            let incomplete = Self.event([
+                "type": "response.incomplete",
+                "response": ["status": "incomplete", "incomplete_details": ["reason": reason]],
+            ])
+
+            let streaming = ResponsesStreamTranslator(streaming: true, model: "m")
+            streaming.head(status: 200)
+            let emissions = streaming.feed(incomplete) + streaming.finish()
+            let terminal = try XCTUnwrap(Self.chunks(emissions).last)
+            let streamedChoice = try XCTUnwrap((terminal["choices"] as? [[String: Any]])?.first)
+            XCTAssertEqual(streamedChoice["finish_reason"] as? String, finishReason, reason)
+            guard case let .chunk(done)? = emissions.last else {
+                return XCTFail("expected the end of the stream")
+            }
+            XCTAssertEqual(String(decoding: done, as: UTF8.self), "data: [DONE]\n\n")
+
+            let buffered = ResponsesStreamTranslator(streaming: false, model: "m")
+            buffered.head(status: 200)
+            _ = buffered.feed(incomplete)
+            guard case let .respond(status, body)? = buffered.finish().last else {
+                return XCTFail("expected a completion response")
+            }
+            XCTAssertEqual(status, 200)
+            let response = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+            let bufferedChoice = try XCTUnwrap((response["choices"] as? [[String: Any]])?.first)
+            XCTAssertEqual(bufferedChoice["finish_reason"] as? String, finishReason, reason)
+        }
     }
 
     func testStreamWithoutCompletionIsAFailure() {
@@ -722,6 +919,10 @@ final class ChatGPTAccountTests: XCTestCase {
         XCTAssertFalse(store.value?.isSignedIn ?? true)
         XCTAssertEqual(store.value?.clientId, "oaiapp_1")
         XCTAssertEqual(store.value?.hostId, "urn:uuid:host")
+        XCTAssertEqual(store.value?.signInEnded, true)
+        let again = ChatGPTLoopback.parse(query: account.beginSignIn(redirectURI: "http://127.0.0.1:9/auth/callback").url.query ?? "")
+        XCTAssertEqual(again["client_id"], "oaiapp_1", "signing in again after it ended re-authenticates the same account")
+        XCTAssertEqual(again["login_hint"], "a@b.c")
     }
 
     func testTemporaryRefreshFailureKeepsSignIn() {
@@ -744,12 +945,62 @@ final class ChatGPTAccountTests: XCTestCase {
         XCTAssertEqual(query["redirect_uri"], "http://127.0.0.1:1455/auth/callback")
         XCTAssertTrue(query["ext_agent_host_id"]?.hasPrefix("urn:uuid:") ?? false)
         XCTAssertNotEqual(query["code_challenge"], first.verifier)
-        let again = ChatGPTAccount(store: MemoryChatGPTStore(signedIn(expiresIn: 0).signedOut)) { _ in nil }.beginSignIn(redirectURI: "http://127.0.0.1:9/auth/callback")
+        let again = ChatGPTAccount(store: MemoryChatGPTStore(signedIn(expiresIn: 0).ended)) { _ in nil }.beginSignIn(redirectURI: "http://127.0.0.1:9/auth/callback")
         let second = ChatGPTLoopback.parse(query: again.url.query ?? "")
         XCTAssertEqual(second["client_id"], "oaiapp_1")
         XCTAssertNil(second["agent_name_hint"])
         XCTAssertEqual(second["ext_agent_host_id"], "urn:uuid:host")
         XCTAssertEqual(second["login_hint"], "a@b.c")
+    }
+
+    func testSigningOutLetsTheNextSignInPickAnyAccount() throws {
+        func fresh(_ query: [String: String], _ why: String) {
+            XCTAssertEqual(query["client_id"], ChatGPTAccount.registrationClient, why)
+            XCTAssertEqual(query["agent_name_hint"], ChatGPTAccount.appName, why)
+            XCTAssertNil(query["login_hint"], why)
+            XCTAssertNotEqual(query["ext_agent_host_id"], "urn:uuid:host", why)
+            XCTAssertTrue(query["ext_agent_host_id"]?.hasPrefix("urn:uuid:") ?? false, why)
+        }
+        let store = MemoryChatGPTStore(signedIn(expiresIn: 3600))
+        let account = ChatGPTAccount(store: store) { _ in nil }
+        account.signOut()
+        XCTAssertFalse(account.isSignedIn)
+        XCTAssertEqual(store.value?.clientId, "")
+        XCTAssertNil(store.value?.email)
+        XCTAssertNil(store.value?.subject)
+        XCTAssertNil(store.value?.idToken)
+        XCTAssertNotEqual(store.value?.hostId, "urn:uuid:host")
+        fresh(ChatGPTLoopback.parse(query: account.beginSignIn(redirectURI: "http://127.0.0.1:9/auth/callback").url.query ?? ""), "after signing out")
+        let olderSignOut = ChatGPTAccount(store: MemoryChatGPTStore(signedIn(expiresIn: 0).signedOut)) { _ in nil }
+        fresh(ChatGPTLoopback.parse(query: olderSignOut.beginSignIn(redirectURI: "http://127.0.0.1:9/auth/callback").url.query ?? ""), "after a sign-out an older Dictator saved with the first account's registration")
+        var withoutPlan = signedIn(expiresIn: 3600)
+        withoutPlan.scopes = ["openid"]
+        let allowPlan = ChatGPTLoopback.parse(query: ChatGPTAccount(store: MemoryChatGPTStore(withoutPlan)) { _ in nil }.beginSignIn(redirectURI: "http://127.0.0.1:9/auth/callback").url.query ?? "")
+        XCTAssertEqual(allowPlan["client_id"], "oaiapp_1", "allowing plan usage re-authenticates the signed-in account")
+        XCTAssertEqual(allowPlan["login_hint"], "a@b.c")
+    }
+
+    func testASecondAccountSignsInWithItsOwnRegistration() throws {
+        let key = try TestRSAKey()
+        let store = MemoryChatGPTStore(signedIn(expiresIn: 3600))
+        var nonce = ""
+        let account = ChatGPTAccount(store: store) { request in
+            if request.url?.absoluteString == ChatGPTAccount.jwksURL {
+                return (200, key.jwks)
+            }
+            let token = key.sign(["iss": ChatGPTAccount.issuer, "aud": "oaiapp_2", "sub": "user-2", "email": "second@example.com", "nonce": nonce, "exp": Int(Date().timeIntervalSince1970) + 600])
+            return (200, try! JSONSerialization.data(withJSONObject: ["access_token": "access-2", "refresh_token": "refresh-2", "id_token": token, "expires_in": 3600, "scope": "openid email offline_access resource.invoke chatgpt.tokens.use.direct"]))
+        }
+        account.signOut()
+        let authorization = account.beginSignIn(redirectURI: "http://127.0.0.1:1455/auth/callback")
+        nonce = authorization.nonce
+        let credentials = try account.completeSignIn(authorization, callback: ["state": authorization.state, "code": "c", "client_id": "oaiapp_2"]).get()
+        XCTAssertEqual(credentials.clientId, "oaiapp_2")
+        XCTAssertEqual(credentials.email, "second@example.com")
+        XCTAssertEqual(credentials.subject, "user-2")
+        XCTAssertNil(credentials.signInEnded)
+        XCTAssertEqual(store.value, credentials)
+        XCTAssertTrue(account.isSignedIn)
     }
 
     func testSignInVerifiesTheIdTokenAndSavesPlanScope() throws {
@@ -857,6 +1108,55 @@ final class ChatGPTProxyTests: XCTestCase {
         XCTAssertEqual(upstream.value(forHTTPHeaderField: "conversation_id"), key)
     }
 
+    func testEachAgentConversationKeepsItsOwnCacheKeyOnTheChatGPTRoute() throws {
+        StubProtocol.respond = { _ in (200, ["Content-Type": "text/event-stream"], ResponsesBridgeTests.toolCallStream) }
+        let body = "{\"model\":\"gpt-6.1-sol\",\"stream\":true,\"messages\":[{\"role\":\"system\",\"content\":\"be brief\"},{\"role\":\"user\",\"content\":\"hi\"}]}"
+        let proxy = makeProxy()
+        func send(_ conversation: String?) throws -> (key: String, session: String?) {
+            let header = conversation.map { "\(OpenCodeGo.sessionHeader): \($0)\r\n" } ?? ""
+            let result = exchange("POST /llm/v1/chat/completions HTTP/1.1\r\nAuthorization: Bearer vm-placeholder\r\n\(header)Content-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)", serve: proxy.serve)
+            XCTAssertTrue(result.head.hasPrefix("HTTP/1.1 200"), result.head)
+            let sent = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(StubProtocol.bodies.last)) as? [String: Any])
+            return (try XCTUnwrap(sent["prompt_cache_key"] as? String), StubProtocol.requests.last?.value(forHTTPHeaderField: "session_id"))
+        }
+        let first = try send("chat-a")
+        let again = try send("chat-a")
+        let other = try send("chat-b")
+        let shared = try send(nil)
+        XCTAssertEqual(first.key, again.key, "every step of one conversation reuses its cached prefix")
+        XCTAssertNotEqual(first.key, other.key, "two conversations with the same instructions don't crowd one cache bucket or share turn state")
+        XCTAssertNotEqual(first.key, shared.key)
+        XCTAssertEqual(shared.key, ResponsesBridge.cacheKey(model: "gpt-6.1-sol", instructions: "be brief"))
+        XCTAssertEqual(first.session, first.key)
+        XCTAssertEqual(other.session, other.key)
+        XCTAssertFalse(first.key.contains("chat-a"))
+        var config = HarnessConfig.default
+        config.use(LLMProviders.provider(id: "chatgpt")!, model: "gpt-6.1-sol")
+        XCTAssertTrue(GuestScripts.bootstrap(config: config, agentAPIKey: "vm-test-key").contains("providers.dictator.session_affinity_header \(OpenCodeGo.sessionHeader)"))
+    }
+
+    func testChatGPTSignInDoesNotSendInlineSystemRolesOverHTTP() throws {
+        StubProtocol.respond = { _ in
+            let body = StubProtocol.bodies.last ?? Data()
+            let sent = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
+            let input = sent?["input"] as? [[String: Any]] ?? []
+            if input.contains(where: { $0["role"] as? String == "system" }) {
+                return (400, ["Content-Type": "application/json"], Data(#"{"detail":"System messages are not allowed"}"#.utf8))
+            }
+            return (200, ["Content-Type": "text/event-stream"], ResponsesBridgeTests.toolCallStream)
+        }
+        let body = #"{"model":"gpt-6.1-sol","stream":true,"messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"First turn"},{"role":"system","content":"Continue with this context."},{"role":"user","content":"Next turn"}]}"#
+        let result = exchange("POST /llm/v1/chat/completions HTTP/1.1\r\nAuthorization: Bearer vm-placeholder\r\nContent-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)", serve: makeProxy().serve)
+        XCTAssertTrue(result.head.hasPrefix("HTTP/1.1 200"), result.body)
+        XCTAssertTrue(result.body.hasSuffix("data: [DONE]\n\n"), result.body)
+        let data = try XCTUnwrap(StubProtocol.bodies.last)
+        let sent = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(sent["instructions"] as? String, "Be brief.")
+        let input = try XCTUnwrap(sent["input"] as? [[String: Any]])
+        XCTAssertEqual(input.compactMap { $0["role"] as? String }, ["user", "developer", "user"])
+        XCTAssertEqual((input.dropFirst().first?["content"] as? [[String: String]])?.first?["text"], "Continue with this context.")
+    }
+
     func testChatGPTsRetryAfterReachesTheAgent() {
         StubProtocol.respond = { _ in (429, ["Content-Type": "application/json", "Retry-After": "7"], Data("{\"error\":{\"message\":\"Rate limit reached\",\"type\":\"rate_limit_exceeded\"}}".utf8)) }
         let body = "{\"model\":\"gpt-6.1-sol\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
@@ -906,9 +1206,9 @@ final class ChatGPTProxyTests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(started), 0.3)
         StubProtocol.silentRequests = 0
         StubProtocol.requests = []
-        let other = exchange(request("{\"model\":\"gpt-6.1-sol\",\"stream\":true,\"messages\":[{\"role\":\"system\",\"content\":\"other chat\"},{\"role\":\"user\",\"content\":\"hi\"}]}"), serve: proxy.serve)
+        let other = exchange(request("{\"model\":\"gpt-6.1-sol\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"a different question\"}]}"), serve: proxy.serve)
         XCTAssertTrue(other.head.hasPrefix("HTTP/1.1 200"), other.head)
-        XCTAssertEqual(StubProtocol.requests.count, 1, "another conversation still asks ChatGPT")
+        XCTAssertEqual(StubProtocol.requests.count, 1, "a different request still asks ChatGPT even with the same prompt cache key")
     }
 
     func testUpstreamOverrideOnlyAcceptsLoopback() {

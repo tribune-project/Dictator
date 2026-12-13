@@ -25,10 +25,10 @@ From the Telegram checkout, `tools/tgdocs/tgdocs search "<words>"` searches thes
 | A plugin (CLI, API, MCP server) | one `.md` file in `plugins/` | `PluginManifestTests` |
 | A tool the agent can call | a `ToolService` + `ToolHandler` in `Sources/HarnessCore/Tools/` | `ToolServicesTests` |
 | A setting the agent can change from chat | `HarnessControls` + `HarnessTools.swift` | `ToolServicesTests` |
-| A Telegram action | `telegram-tools.json` and its area file in `packages/LocalAgent/Sources/LocalAgent/Areas/` | `LocalAgentEngineActionTests` |
-| A chat feature in Telegram | `packages/AIAssistantUI`, records in `packages/LocalAgent/Sources/LocalAgent/AIAssistantHistory.swift` | `AIAssistantConversationsTests` |
+| A Telegram action | `telegram-tools.json` and its area file in `Packages/LocalAgent/Sources/LocalAgent/Areas/` | `LocalAgentEngineActionTests` |
+| A chat feature in Telegram | `packages/AIAssistantUI`, records in `Packages/LocalAgent/Sources/LocalAgent/AIAssistantHistory.swift` | `AIAssistantConversationsTests` |
 | What the agent can build in Telegram (add-ons, starters, the add-on guide) | `packages/AssistantStudio` in Telegram, then regenerate `GuestAddons.generated.swift` and `docs/assistant-capability-guide.md` ([docs/building-ui.md](docs/building-ui.md#knowledge)) | `StarterTests`, `AddonToolsTests` |
-| Changes to Telegram's own screens | the `loom_*` tools in `packages/Loom/Sources/LoomTools/Agent`, `Areas/LoomActions.swift`, the agent's loop in `GuestFiles.screenChangeGuide` | `AgentToolsTests` (LoomTelegram), `AddonToolsTests` |
+| Changes to Telegram's own screens | the fast design lane `change_design` in `Sources/HarnessCore/Design`, the `loom_*` tools in `packages/Loom/Sources/LoomTools/Agent` and `Areas/LoomActions.swift`, the guide in `GuestFiles.screenChangeGuide` | `DesignLaneTests`, `AgentToolsTests` (LoomTelegram), `AddonToolsTests` |
 | Message widgets and games | `Sources/LoomWidgetKit`, `GuestWidgets.swift` | `LoomWidgetTests` |
 | A client endpoint | `ClientServer.swift` (chat, status, controls) or `ClientServer+Workspace.swift` (tasks, automations, plugins, models, agents, memory), and `LocalAgentClient.swift` | `AgentBridgeTests`, `LocalAgentClientTests` |
 | A chat command that works without the model | a handler method in `Sources/HarnessCore/Commands/<Topic>Commands.swift` and one `ChatCommand` line, with its help, in `ClientServer.commands`; `/commands` and every client get it | `ClientCommandsTests` |
@@ -39,6 +39,13 @@ From the Telegram checkout, `tools/tgdocs/tgdocs search "<words>"` searches thes
 | The model key, pairing and model choice | `Harness+Credentials.swift` | `PairingAndPluginTests` |
 | Limits, VM resources and disk | `Harness+Controls.swift` | `ToolServicesTests` |
 | The remote control bot (Bot API polling, pairing, owner filter, streamed replies, media both ways, ephemeral group commands, inline answers) | `Sources/HarnessCore/TelegramBot/` | `TelegramBotEphemeralRulesTests`, `TelegramBotSingleReplyTests`, `TelegramBotEphemeralRunnerTests`, `TelegramBotSendGlueTests`, `TelegramBotRulesTests`, `TelegramBotRunnerTests`, `TelegramBotStreamTests`, `TelegramBotStreamingRunnerTests`, `TelegramBotIncomingMediaTests`, `TelegramBotOutgoingMediaTests`, `TelegramBotMediaRunnerTests`, `TelegramBotDeliveryDivertTests`, `TelegramBotHarnessTests` |
+
+## Agent health checks
+
+After local or remote startup, schedule the first health check after 15 seconds. Schedule the next one only
+when the previous check finishes so slow checks cannot overlap. The delay keeps the counters for this run
+without holding a worker thread or retaining the agent link. Check that the link is still current before
+doing any work, since a restart can replace it during the delay.
 
 ## Plugins
 
@@ -110,6 +117,15 @@ Never let the agent:
 - reach secret chats or service notifications;
 - approve its own confirmation.
 
+With "Run commands without asking" off (`autoApprove`, always off in Lockdown), Hermes holds risky terminal commands
+for approval. Its API server can't send that prompt anywhere itself, so it puts an `approval.request` event in the
+streamed turn. `AgentLink` takes it out of the stream (it never reaches the activity feed) and hands it to
+`Harness.commandApproval`, which asks the user: the Telegram bot in place for a bot conversation, otherwise a card in
+the Telegram chat that asked, otherwise an alert on the Mac. The answer goes back to `POST /v1/runs/<run>/approval`
+(`once`, `session`/`always` for Always Allow outside Lockdown, or `deny`). A card nobody answers denies the command,
+and a conversation started by an incoming message or an evaluation chat is denied without asking. Tests:
+`AgentApprovalTests`.
+
 ## Telegram actions
 
 A call travels like this: Hermes calls `mcp__telegram__<action>`; `harness_mcp.py telegram` in the VM posts the
@@ -121,7 +137,7 @@ that as the tool result. The schema and the default rule come from `telegram-too
 dispatcher and Settings → Telegram always agree. Telegram reports the actions it really has
 (`POST /v1/telegram-tools`); the broker refuses any other one with "this Telegram build doesn't offer it".
 
-Actions are grouped by area, one file each in `packages/LocalAgent/Sources/LocalAgent/Areas/` (accounts, bots,
+Actions are grouped by area, one file each in `Packages/LocalAgent/Sources/LocalAgent/Areas/` (accounts, bots,
 gifts, live locations, the Mac's location, QR codes, storage and network usage, ...; `ls` the folder). An area file holds
 everything for its actions: the environment protocol with "unsupported" defaults, the dispatcher cases that validate
 arguments and ask for consent, and the Telegram implementation. Chats, messages and news use the core
@@ -132,7 +148,7 @@ links and moderation cases are in `LocalAgentEngineActions.swift`. `batch` stays
 
 To add an action to an existing area:
 
-1. Describe it in `packages/LocalAgent/Sources/LocalAgent/Resources/telegram-tools.json`: name, group, title,
+1. Describe it in `Packages/LocalAgent/Sources/LocalAgent/Resources/telegram-tools.json`: name, group, title,
    default rule, description and JSON-schema parameters. The harness and the Telegram settings UI both read it.
 2. In the area file, add the method to the area's protocol and its default, a `case` in the area's `perform…`
    function, and the implementation in the `TelegramAgentEnvironment` extension.
@@ -215,13 +231,21 @@ restart, an update or a compaction) is seeded from it (`AgentLink.seed`). `/comp
 agent for a summary (`POST /v1/compact`). The summary is stored as a `summary` record and leads every later seed, and
 sending is paused while it runs. Custom agents keep one memory shared by their chat and `ask_agent`.
 
+In `AIAssistantConversations`, insert a new peer or group conversation in memory and save it with its binding in
+`update`. Saving before and after binding rewrites the encrypted list twice. An interruption between the two
+writes can leave an unlinked chat on disk. Retry the initial binding once if its first save fails.
+
 Long-term memory about the user (`UserMemory`, `memory.json`) is shared by every chat, agent, task and automation.
 The agent writes it with the `memory` tools, a daily review of recorded turns adds and corrects items, and new
 sessions start with `card()`. The Memory page in the app and the chat tools edit the same store.
+The in-memory cache of notes already shown to a session is capped at `UserMemory.sessionsRemembered` even when
+the first message skips recall. Evicting a session from that cache leaves the saved notes intact.
 
 Deep memory (`DeepMemory.swift`) is the Hindsight plugin plus its Mac-side client. `HarnessPlugins.defaults` installs
 it in the provisioning boot, next to Hermes, like the toolbox. `DeepMemory.sync` sends unsent turns, changed or forgotten facts and
-`UsageLog` digests and remembers what it sent. A missing bank (404 on `stats`) resets that state, so everything is
+`UsageLog` digests and remembers what it sent. The intermediate fact checkpoint runs only when facts change
+or a previous save needs a retry. Scheduled sync still saves the final status on every run.
+A missing bank (404 on `stats`) resets that state, so everything is
 sent again. `UserMemory.context(..., deep:)` runs the deep recall alongside the local one under one deadline, so a
 slow VM never delays a reply. App usage comes from Telegram through `POST /v1/usage` (`LocalAgentUsageCollector`) and
 is kept only while learning is on (`POST /v1/memory/settings`). Tests: `DeepMemoryTests`, `UsageLogTests`, with
@@ -243,7 +267,17 @@ starts (a task, a file, a widget) is delivered to the right chat.
   posted only if the wake fails or stays silent. `unreported` keeps the report across restarts. Delegations have their
   own cap (`maxDelegations`) and depth limit (`maxDelegationDepth`).
 - The caller is identified from the calling session, not from what the model says; `from` is only a fallback.
-  Messages from other agents are framed as not coming from the user, and can't approve anything.
+  The asked agent sees who asks (`Your fellow agent "X" asks you:`, `The user's main assistant asks you:`), never
+  "the user". SOUL and `ASSISTANT.md` tell every agent that a teammate's request is a task within its role, so a
+  harmless question isn't refused for not coming from the user directly, and that no agent can approve anything for
+  the user.
+- Provenance follows the chain. A question that starts in a hook or automation run (`AppHooks.capsWrites`) is marked
+  "in an automatic run … which may pass on text written by someone other than the user", and so is every question
+  asked further down that chain (`TaskToolHandler.automaticKeys`) and every job delegated from it
+  (`BackgroundTasks.delegatedByAutomaticRun`). An agent asked that way answers but sends, changes, deletes, installs
+  or reveals nothing because it asked. Conversations started by incoming messages (hooks, watches) can't ask or
+  delegate at all (`InjectionGuard.othersAllowed`), and an asked agent inherits its asker's taint
+  (`InjectionGuard.inherit`), so its tools are gated as the asker's are.
 
 Live checks run against the real agent with `agent-harness eval --suite team`. Agents created from an evaluation
 chat are scratch agents: kept in memory only, hidden from Telegram, mapped to the read-only evaluation chat, and the
@@ -254,7 +288,9 @@ only agents that can be delegated to from there.
 A mission (`Missions`, `missions.json`) is the record of a job that involves other people and waiting: the goal, the
 user's rules and autonomy (`draft` or `send`), contacts with their status, offers and follow-up times, and a log. The
 timer wakes the mission's session (`mission-<id>-<created>`, in the owning agent's role if any) when a follow-up or
-the deadline is due, and posts the reply to the mission's chat unless it is `NO_REPLY`. Contacts stop being chased
+the deadline is due, and posts the reply to the mission's chat unless it is `NO_REPLY`. Save a completed follow-up
+and its log entry in the same atomic write so a restart cannot see the outcome without its note. If that write fails,
+retry the same snapshot once. Transient failures keep their retry schedule without a log entry. Contacts stop being chased
 after `maximumFollowUps`. The safety text returned by `mission_get` is the contract every turn follows: drafts are
 reviewed by the user, and paying, booking, cancelling or accepting terms always needs the user. To support a new kind of
 job, add it to `Missions.kinds` and give it a section in the `missions` skill; add statuses only when a playbook needs
@@ -291,7 +327,9 @@ changes Lockdown or loosens a rule; `SetupScopeTests` lists routes that must sta
 
 Dictator ships in English, Russian, Ukrainian, Spanish, Italian and Persian. User-facing text lives in
 `Sources/AgentHarnessApp/Resources/<lang>.lproj` and `Sources/HarnessCore/Resources/<lang>.lproj`; lookups follow the
-preferred app language and fall back to English. `CoreL10n.diagnostic` translates diagnostics where they are shown,
+preferred app language and fall back to English. `Packages/LocalAgent` and `Packages/AgentAccessibility` run inside Telegram, so their text
+is Telegram's: keys in Telegram's `Telegram-Mac/en.lproj/Localizable.strings`, accessors in `Strings+<Target>.swift`
+written by Telegram's `python3 -B tools/l10n gen`, translations from Telegram's language packs. `CoreL10n.diagnostic` translates diagnostics where they are shown,
 while `HarnessMessage.diagnostic` keeps English for the journal, the model and retry logic. CLI usage, debug routes,
 tool payloads for the model and evaluation fixtures stay English and are never reused as UI labels.
 `LocalizationTests` runs `Tests/LocalizationLint.py`, which finds hard-coded UI text, and checks every language has
@@ -325,7 +363,7 @@ every key.
 
 ```
 cd tools/agent-harness && swift test
-cd packages/LocalAgent && swift test
+cd Packages/LocalAgent && swift test
 ```
 
 Every plugin file is parsed and its setup is checked with `bash -n`. Every tool service must have instructions and

@@ -30,6 +30,23 @@ final class TurnRecipesTests: XCTestCase {
         XCTAssertNil(recipes.hint(for: "send 10 photos for me", chat: "5-2"))
     }
 
+    func testWidgetCheckShortcutLeavesTheRequestedDeliveryToFinish() throws {
+        let recipes = TurnRecipes(url: nil)
+        let request = "deliver my calculator widget"
+        let calls = ["check_widget", "send_widget"].map { tool in
+            (id: tool, name: "tool_call", arguments: #"{"name":"mcp__widgets__\#(tool)","arguments":{"name":"calculator"}}"#, output: #"{"ok":true}"#)
+        }
+        recipes.note(body: body(user: request, calls: calls))
+        recipes.learn(chat: "fixture", request: request)
+        XCTAssertEqual(recipes.all.first?.steps.map(\.label), ["mcp__widgets__check_widget"])
+        let hint = try XCTUnwrap(recipes.hint(for: request, chat: "fixture"))
+        XCTAssertTrue(hint.contains("complete any remaining steps the user asked for"))
+        for guide in [GuestFiles.soul(config: .default), GuestFiles.handbook(config: .default)] {
+            XCTAssertTrue(guide.contains("call the tool once"))
+            XCTAssertTrue(guide.contains("call send_widget after check_widget succeeds"))
+        }
+    }
+
     func testOnlyMeaningfulSharedWordsMatchAShortcut() {
         let recipes = TurnRecipes(url: nil)
         recipes.note(body: body(user: "what is the time in Tokyo", calls: [timerCall]))
@@ -89,6 +106,17 @@ final class TurnRecipesTests: XCTestCase {
         recipes.note(body: body(user: replying, calls: [timerCall]))
         recipes.learn(chat: "5-1", request: replying)
         XCTAssertEqual(recipes.all.count, 1, "Telegram's own wrappers around a user message are still learned from")
+    }
+
+    func testStepLimitCountsOnlyDistinctSuccessfulCallsInOrder() throws {
+        let calls = ["A", "B", "A", "C", "D", "E", "F"].enumerated().map { index, chat in
+            let arguments = index == 2
+                ? #"{"arguments":{"chat":"A"},"name":"mcp__telegram__get_messages"}"#
+                : #"{"name":"mcp__telegram__get_messages","arguments":{"chat":"\#(chat)"}}"#
+            return (id: "c\(index)", name: "tool_call", arguments: arguments, output: chat == "B" ? "error" : "ok")
+        }
+        let parsed = try XCTUnwrap(TurnRecipes.parse(body(user: "review these chats", calls: calls)))
+        XCTAssertEqual(parsed.steps.map(\.arguments), [0, 3, 4, 5].map { TurnRecipes.compact(calls[$0].arguments) })
     }
 
     func testOnlySafeSucceededBridgedCallsAreKept() {

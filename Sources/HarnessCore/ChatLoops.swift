@@ -9,7 +9,7 @@ public struct ChatLoop: Codable, Equatable {
     public let id: Int
     public let chat: String
     public let agent: Int?
-    public let session: String
+    public var session: String
     public let prompt: String
     public let pace: Pace
     public let interval: Int?
@@ -217,9 +217,8 @@ public final class ChatLoops {
     private let ids: IdCounter
     private var running: [Int: String] = [:]
     private var decisions: [Int: Decision] = [:]
-    private var ticking = false
-    private let wake = NSCondition()
-    private var nudged = false
+    private let queue = DispatchQueue(label: "harness.chat-loops", qos: .utility)
+    private var timer: DispatchSourceTimer?
     public var onChange: (() -> Void)?
     public var agentExists: ((Int) -> Bool)?
 
@@ -235,7 +234,11 @@ public final class ChatLoops {
         self.run = run
         self.deliver = deliver
         if let stored = StateFile.load([ChatLoop].self, from: url, dates: true, journal: journal) {
-            items = stored
+            items = stored.map { saved in
+                var loop = saved
+                loop.session = CustomAgent.scopeLegacySession(loop.session, to: loop.chat)
+                return loop
+            }
         }
     }
 
@@ -272,6 +275,7 @@ public final class ChatLoops {
             lock.unlock()
             return .failure(HarnessFailure(CoreL10n.message("chatLoops.this.chat.already.has.loops.stop.one.first", ChatLoops.maximumPerChat)))
         }
+        let session = CustomAgent.scopeLegacySession(session, to: chat)
         let loop = ChatLoop(id: ids.take(after: items.map(\.id)), chat: chat, agent: agent, session: session, prompt: prompt, pace: interval == nil ? .selfPaced : .fixed, interval: interval, scheduled: date, nextRun: date, runs: 0, quiet: 0, failures: 0, lastRun: nil, lastReply: nil, reason: nil, fallback: false, created: date, expires: date.addingTimeInterval(ChatLoops.lifetime))
         items.append(loop)
         saveLocked()
@@ -352,24 +356,20 @@ public final class ChatLoops {
 
     public func start() {
         lock.lock()
-        guard !ticking else {
-            lock.unlock()
-            return
-        }
-        ticking = true
-        lock.unlock()
-        Thread.detachNewThread { [weak self] in
-            while let self, self.isTicking {
-                autoreleasepool { self.tick() }
-                let delay = self.sleepAfterTick()
-                self.wake.lock()
-                if !self.nudged {
-                    self.wake.wait(until: Date().addingTimeInterval(delay))
-                }
-                self.nudged = false
-                self.wake.unlock()
+        defer { lock.unlock() }
+        guard timer == nil else { return }
+        let source = DispatchSource.makeTimerSource(queue: queue)
+        source.setEventHandler { [weak self, weak source] in
+            guard let self, let source, !source.isCancelled else { return }
+            autoreleasepool { self.tick() }
+            let delay = self.sleepAfterTick()
+            if !source.isCancelled {
+                source.schedule(wallDeadline: .now() + delay)
             }
         }
+        timer = source
+        source.schedule(wallDeadline: .now())
+        source.activate()
     }
 
     static let idleTick: TimeInterval = 60
@@ -387,23 +387,22 @@ public final class ChatLoops {
     }
 
     private func nudge() {
-        wake.lock()
-        nudged = true
-        wake.signal()
-        wake.unlock()
+        guard let source = lock.withLock({ timer }) else { return }
+        queue.async { [weak source] in
+            guard let source, !source.isCancelled else { return }
+            source.schedule(wallDeadline: .now())
+        }
     }
 
     public func stopTicking() {
         lock.lock()
-        ticking = false
+        timer?.cancel()
+        timer = nil
         lock.unlock()
-        nudge()
     }
 
-    private var isTicking: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return ticking
+    deinit {
+        timer?.cancel()
     }
 
     public func tick() {

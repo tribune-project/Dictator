@@ -143,7 +143,7 @@ public final class TelegramChatNames {
             return []
         }
         var full: [Span] = []
-        var partial: [Int: [String]] = [:]
+        var loose: [(title: String, words: [Word])] = []
         for name in names {
             guard let indexed = indexedTitle(name.title), !indexed.words.isEmpty else {
                 continue
@@ -160,15 +160,18 @@ public final class TelegramChatNames {
                 full.append(Span(title: name.title, start: start, length: title.count, before: nil, after: nil))
                 continue
             }
-            guard name.person, title.count >= 2 else {
-                continue
+            if name.person, title.count >= 2 {
+                loose.append((name.title, title))
             }
-            if let position = words.indices.first(where: { index in title.contains { $0.capitalized && $0.folded.count >= 3 && sameWord($0, words[index]) } }) {
+        }
+        let taken = Set(full.flatMap { $0.start ..< $0.start + $0.length })
+        var partial: [Int: [String]] = [:]
+        for name in loose {
+            if let position = words.indices.first(where: { index in !taken.contains(index) && name.words.contains { $0.canMatchAsPartialName && sameWord($0, words[index]) } }) {
                 partial[position, default: []].append(name.title)
             }
         }
-        let taken = Set(full.map(\.start))
-        let unique = partial.filter { !taken.contains($0.key) && $0.value.count == 1 }.map { Span(title: $0.value[0], start: $0.key, length: 1, before: nil, after: nil) }
+        let unique = partial.filter { $0.value.count == 1 }.map { Span(title: $0.value[0], start: $0.key, length: 1, before: nil, after: nil) }
         let ordered = (full + unique).sorted { $0.start != $1.start ? $0.start < $1.start : $0.title.count > $1.title.count }
         return Array(ordered.prefix(maximumMentions))
     }
@@ -187,6 +190,7 @@ public final class TelegramChatNames {
         let parts: [String]
         let script: Script
         let capitalized: Bool
+        let canMatchAsPartialName: Bool
         let first: Bool
         let lemma: String?
     }
@@ -257,8 +261,20 @@ public final class TelegramChatNames {
         }
         var words: [Word] = []
         for piece in pieces {
-            let parts = piece.text.split(whereSeparator: { $0 == "'" || $0 == "’" }).map { fold(String($0)) }.filter { !$0.isEmpty }
-            let word = Word(folded: fold(piece.text), exact: TextLanguage.exact(piece.text), parts: parts.count > 1 ? parts : [], script: piece.script, capitalized: piece.text.first?.isUppercase == true, first: words.isEmpty, lemma: lemmaAt[piece.range].map(fold))
+            let components = piece.text.split { $0 == "'" || $0 == "’" }
+            let parts = components.count > 1 ? components.map { fold(String($0)) }.filter { !$0.isEmpty } : []
+            let folded = fold(piece.text)
+            let capitalized = piece.text.first?.isUppercase == true
+            let word = Word(
+                folded: folded,
+                exact: TextLanguage.exact(piece.text),
+                parts: parts.count > 1 ? parts : [],
+                script: piece.script,
+                capitalized: capitalized,
+                canMatchAsPartialName: capitalized && folded.count >= minimumSkeleton,
+                first: words.isEmpty,
+                lemma: lemmaAt[piece.range].map(fold)
+            )
             if !word.folded.isEmpty {
                 words.append(word)
             }
@@ -314,6 +330,9 @@ public final class TelegramChatNames {
         }
         let word = textWord.folded
         let common = zip(title, word).prefix(while: { $0 == $1 }).count
+        guard common >= minimumSkeleton else {
+            return false
+        }
         let ending = word.count - common
         guard ending >= 1, ending <= (textWord.first ? 1 : maximumEnding) else {
             return false

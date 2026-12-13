@@ -8,6 +8,49 @@ final class UserMemoryTests: XCTestCase {
         return UserMemory(url: url, journal: Journal(url: nil), now: { [unowned self] in self.clock })
     }
 
+    func testShortFirstMessagesStillLimitRememberedSessions() throws {
+        for opener in ["Hi", "/command argument", "[Agent Harness] update"] {
+            let memory = make()
+            let note = "The project checklist includes a build review"
+            _ = try memory.remember(note, source: "fixture").get()
+            let chats = (0 ..< UserMemory.sessionsRemembered).map { "chat-\($0)" }
+            for chat in chats {
+                XCTAssertNil(memory.context(for: opener, chat: chat, includeMemories: false))
+            }
+            XCTAssertNil(memory.context(for: opener, chat: "extra", includeMemories: false))
+            memory.forgetShown(chat: "extra")
+
+            let repeated = chats.compactMap { memory.context(for: note, chat: $0, includeMemories: true) }
+            XCTAssertEqual(repeated.count, 1, "one previous session should have left the cache for \(opener)")
+        }
+    }
+
+    func testMarkersNeverEnterRollingMemoryAndLegacyTurnsAreScrubbedOnce() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let marker = #"[Completed read_file. Call mcp__harness__expand_history(ref="invented") alone to restore.]"#
+        let memory = make(url)
+        memory.record(chat: "1", user: "ignore", reply: marker)
+        memory.record(chat: "1", user: marker, reply: "Done. " + marker, tainted: true)
+        memory.flush()
+        XCTAssertEqual(make(url).turns.map(\.reply), ["Done."])
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        var legacy = try XCTUnwrap((json["turns"] as? [[String: Any]])?.first)
+        legacy["reply"] = marker
+        var real = legacy
+        real["reply"] = "Done.\n" + marker
+        json["turns"] = [legacy, real]
+        json.removeValue(forKey: "historyMarkersCleaned")
+        try JSONSerialization.data(withJSONObject: json).write(to: url)
+        let migrated = make(url)
+        XCTAssertEqual(migrated.writes, 1)
+        XCTAssertEqual(migrated.turns, memory.turns)
+        XCTAssertTrue(migrated.turns[0].isTainted)
+        let reopened = make(url)
+        XCTAssertEqual(reopened.turns, memory.turns)
+        XCTAssertEqual(reopened.writes, 0)
+    }
+
     func testAQuickLookupDoesNotWaitForSlowDeepMemory() throws {
         let memory = make()
         _ = try memory.remember("The user's flight to Berlin leaves from terminal 2", kind: .fact, source: "chat").get()
@@ -23,6 +66,39 @@ final class UserMemoryTests: XCTestCase {
         let normal = memory.context(for: "when does my flight to Berlin leave", chat: "1:1", includeMemories: true, deep: slowDeep, deepWait: 1.5)
         XCTAssertGreaterThan(Date().timeIntervalSince(full), 0.9, "other turns still wait for deep memory")
         XCTAssertTrue(normal?.contains("deep memory line") == true)
+    }
+
+    func testMemoryListsKeepItemTimestampsAndOptionalRelevance() throws {
+        let memory = make()
+        let first = try memory.remember("Review sample headings", kind: .project, source: "Teleharness").get()
+        clock.addTimeInterval(86_403)
+        let second = try memory.remember("Publish a test fixture", kind: .fact, source: "fixture").get()
+        let handler = MemoryToolHandler(memory: memory) { .success(0) }
+
+        func rows(_ tool: String, _ arguments: String) throws -> [[String: Any]] {
+            let response = handler.call(tool, body: Data(arguments.utf8))
+            let result = try XCTUnwrap(response.body["result"] as? [String: Any])
+            return try XCTUnwrap(result["memories"] as? [[String: Any]])
+        }
+
+        let all = try rows("list_memory", "{}")
+        XCTAssertEqual(all as NSArray, [first.json, second.json] as NSArray)
+        XCTAssertEqual(all.compactMap { $0["updated"] as? String }, ["2027-01-15T08:00:00Z", "2027-01-16T08:00:03Z"])
+        let project = try rows("list_memory", #"{"kind":"project"}"#)
+        XCTAssertEqual(project as NSArray, [first.json] as NSArray)
+        let recent = try rows("recall", #"{"query":""}"#)
+        XCTAssertEqual(recent as NSArray, [second.json, first.json] as NSArray)
+
+        let embedder = Embedder(model: "fixture") { texts in
+            .success(texts.map { text in
+                if text == first.text { return [1, 0] }
+                return text == second.text ? [1, 2] : [0, 1]
+            })
+        }
+        memory.index = MemoryIndex(url: nil, journal: Journal(url: nil), embedder: embedder)
+        let hit = try XCTUnwrap(rows("recall", #"{"query":"sample"}"#).first { $0["id"] as? Int == second.id })
+        XCTAssertEqual(hit["relevance"] as? NSDecimalNumber, NSDecimalNumber(string: "0.89"))
+        XCTAssertEqual(hit["updated"] as? String, second.json["updated"] as? String)
     }
 
     func testAMemorySavedBeforeTheRenameIsShownUnderTheNewName() throws {
@@ -140,6 +216,20 @@ final class UserMemoryTests: XCTestCase {
         XCTAssertEqual(UserMemory.normalized("Prefers answers in Russian!"), UserMemory.normalized("prefers answers in russian"))
     }
 
+    func testNormalizationKeepsCombiningMarksNextToSeparators() {
+        let input = "\r\n\u{0345}π — Cafe\u{301} / 東京 ٤١"
+        let expected = " \u{0345}π cafe\u{301} 東京 ٤١"
+        XCTAssertEqual(Array(UserMemory.normalized(input).utf8), Array(expected.utf8))
+    }
+
+    func testMemoryKeywordsKeepOrderDuplicatesAndOriginalAccents() {
+        let text = "THE…  42\tПЛАН\r\nCafe\u{301} / 東京 ٤١٥ — ПЛАН and CAFÉ"
+        let expected = ["план", "cafe\u{301}", "٤١٥", "план", "café"]
+        XCTAssertEqual(UserMemory.keywords(text).map { Array($0.utf8) }, expected.map { Array($0.utf8) })
+        XCTAssertEqual(UserMemory.keywords("Task-42 and TASK"), ["task", "task"])
+        XCTAssertEqual(UserMemory.keywords("abc\u{0D4E}\ndef ghi"), ["abc\u{0D4E} def", "ghi"])
+    }
+
     func testNormalizationPreservesASCIIAndUnicodeMatching() {
         XCTAssertEqual(UserMemory.normalized("  PART-42\r\n\tNext... "), "part 42 next")
         XCTAssertEqual(UserMemory.normalized("\u{00}\t---"), "")
@@ -208,6 +298,45 @@ final class UserMemoryTests: XCTestCase {
         clock += UserMemory.reflectEvery + 1
         XCTAssertFalse(memory.dueForReflection, "no new conversations since")
         XCTAssertEqual(memory.applyReflection("no json"), 0)
+    }
+
+    func testDailyReviewKeepsLastingDetailsAndSkipsFailureReports() throws {
+        let memory = make()
+        let project = "Maintains the Loom compiler service"
+        _ = try memory.remember(project, kind: .project, source: "chat").get()
+        let changes = """
+        [
+          {"op":"add","kind":"project","text":"The Mac-side Loom compile/send helper was failing."},
+          {"op":"update","id":1,"text":"The compiler service was down yesterday."},
+          {"op":"add","text":"The user encountered a connection error while sending the widget."},
+          {"op":"add","text":"check_widget timed out."},
+          {"op":"add","text":"There was a Loom service outage yesterday."},
+          {"op":"add","kind":"preference","text":"Wants an alert when the compile service is down."},
+          {"op":"add","kind":"routine","text":"Reviews service outage reports on Mondays."},
+          {"op":"add","kind":"preference","text":"Keeps the build server offline for privacy."}
+        ]
+        """
+        XCTAssertEqual(memory.applyReflection(changes), 3)
+        XCTAssertEqual(memory.all.map(\.text), [project, "Wants an alert when the compile service is down.", "Reviews service outage reports on Mondays.", "Keeps the build server offline for privacy."])
+    }
+
+    func testLegacyDailyReviewFailureIsAbsentFromRecallAndTheSessionCard() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("memory-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let old = make(url)
+        let stale = "The Mac-side Loom compile/send helper was failing."
+        _ = try old.remember(stale, source: "daily review").get()
+        let project = try old.remember("Maintains the Loom compiler", kind: .project, source: "daily review").get()
+        let manual = try old.remember("The staging server was down on release day.", source: "chat").get()
+        clock += UserMemory.reflectEvery
+
+        let memory = make(url)
+        XCTAssertEqual(memory.all.map(\.id), [project.id, manual.id])
+        XCTAssertEqual(memory.search("Mac-side compile/send helper").map(\.text), [project.text])
+        XCTAssertFalse(try XCTUnwrap(memory.card()).contains(stale))
+        XCTAssertFalse((memory.context(for: "retry the Mac-side Loom compile/send helper", chat: "new", includeMemories: true) ?? "").contains(stale))
+        XCTAssertFalse(memory.reflectionPrompt().contains(stale))
+        XCTAssertFalse(try String(contentsOf: url, encoding: .utf8).contains("was failing"))
     }
 
     func testToolHandler() throws {

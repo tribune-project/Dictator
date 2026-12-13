@@ -56,8 +56,34 @@ final class LocalizationTests: XCTestCase {
                 }
             }
         }
+    }
+
+    func testVocabularyPrivacyNoteNamesTheSwitchAndBothDestinations() throws {
+        for language in languages {
+            let translated = try strings(directory("AgentHarnessApp", language).appendingPathComponent("Localizable.strings"))
+            let note = try XCTUnwrap(translated["dictationPage.vocabulary.privacy"])
+            let label = try XCTUnwrap(translated["dictationPage.clean.up.with.ai"])
+            XCTAssertTrue(note.contains("«\(label)»") || note.contains("“\(label)”"), language)
+            XCTAssertTrue(note.contains("Apple Intelligence"), language)
+            XCTAssertTrue(note.contains("Mac"), language)
+        }
+        let english = try strings(directory("AgentHarnessApp", "en").appendingPathComponent("Localizable.strings"))
+        XCTAssertEqual(english["dictationPage.vocabulary.privacy"], "When “Clean up with AI” is on, the vocabulary is sent with the text to Apple Intelligence on this Mac or to the agent's model at its provider.")
+    }
+
+    func testEveryUsageDescriptionIsLocalized() throws {
         let base = try strings(directory("AgentHarnessApp", "en").appendingPathComponent("InfoPlist.strings"))
-        XCTAssertEqual(base.count, 5)
+        let info = try XCTUnwrap(PropertyListSerialization.propertyList(from: Data(contentsOf: package.appendingPathComponent("App/Info.plist")), format: nil) as? [String: Any])
+        let descriptions = info.compactMapValues { $0 as? String }.filter { $0.key.hasSuffix("UsageDescription") }
+        XCTAssertEqual(base, descriptions)
+        XCTAssertNotNil(base["NSRemindersFullAccessUsageDescription"])
+        XCTAssertNotNil(base["NSContactsUsageDescription"])
+        XCTAssertNotNil(base["NSAppleEventsUsageDescription"])
+        let packaging = try String(contentsOf: package.appendingPathComponent("build.sh"))
+        for key in ["NSCalendarsFullAccessUsageDescription", "NSRemindersFullAccessUsageDescription", "NSContactsUsageDescription", "NSAppleEventsUsageDescription"] {
+            XCTAssertTrue(packaging.contains(key), key)
+        }
+        for bundle in ["CLI", "STAGED"] { XCTAssertTrue(packaging.contains("copy_usage_strings \"$\(bundle)\"")) }
         XCTAssertNotNil(base["NSCalendarsFullAccessUsageDescription"])
         for language in languages {
             let translated = try strings(directory("AgentHarnessApp", language).appendingPathComponent("InfoPlist.strings"))
@@ -176,8 +202,8 @@ final class LocalizationTests: XCTestCase {
 
     func testBuiltInMetadataCoverage() throws {
         let base = try strings(directory("HarnessCore", "en").appendingPathComponent("Localizable.strings"))
-        let repository = package.deletingLastPathComponent().deletingLastPathComponent()
-        let data = try Data(contentsOf: repository.appendingPathComponent("packages/LocalAgent/Sources/LocalAgent/Resources/telegram-tools.json"))
+        let repository = package
+        let data = try Data(contentsOf: repository.appendingPathComponent("Packages/LocalAgent/Sources/LocalAgent/Resources/telegram-tools.json"))
         let catalogue = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         let tools = try XCTUnwrap(catalogue["tools"] as? [[String: Any]])
         for tool in tools {

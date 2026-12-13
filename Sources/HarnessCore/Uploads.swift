@@ -22,12 +22,18 @@ public final class UploadStore {
 
     private let lock = NSLock()
     private var uploads: [Upload] = []
+    private var expiryTimer: DispatchSourceTimer?
+    private var nextExpiry: Date?
     private let lifetime: TimeInterval
     private let capacity: Int
 
     public init(lifetime: TimeInterval = 24 * 60 * 60, capacity: Int = 256 * 1024 * 1024) {
         self.lifetime = lifetime
         self.capacity = capacity
+    }
+
+    deinit {
+        expiryTimer?.cancel()
     }
 
     @discardableResult
@@ -41,7 +47,37 @@ public final class UploadStore {
         while uploads.reduce(0, { $0 + $1.data.count }) > capacity, uploads.count > 1 {
             uploads.removeFirst()
         }
+        scheduleExpiryLocked(for: now)
         return upload
+    }
+
+    private func scheduleExpiryLocked(for date: Date) {
+        guard lifetime.isFinite, !uploads.isEmpty else { return }
+        let expiry = date.addingTimeInterval(lifetime)
+        if let nextExpiry, nextExpiry <= expiry { return }
+        nextExpiry = expiry
+        if expiryTimer == nil {
+            let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+            timer.setEventHandler { [weak self] in self?.expireUploads() }
+            expiryTimer = timer
+            timer.resume()
+        }
+        let delay = max(0.1, expiry.timeIntervalSinceNow)
+        expiryTimer?.schedule(wallDeadline: .now() + delay, leeway: .milliseconds(100))
+    }
+
+    private func expireUploads() {
+        lock.lock()
+        defer { lock.unlock() }
+        let now = Date()
+        uploads.removeAll { now.timeIntervalSince($0.date) > lifetime }
+        nextExpiry = nil
+        if let oldest = uploads.lazy.map(\.date).min() {
+            scheduleExpiryLocked(for: oldest)
+        } else {
+            expiryTimer?.cancel()
+            expiryTimer = nil
+        }
     }
 
     public func upload(id: String, now: Date = Date()) -> Upload? {
@@ -82,34 +118,45 @@ public final class UploadStore {
         return nil
     }
 
-    public static func parse(_ value: Any?, transfer: FileTransfer? = nil) -> Result<[(name: String, mimeType: String, data: Data)], HarnessFailure> {
+    public static func parse(_ value: Any?, transfer: FileTransfer? = nil, language: String? = nil) -> Result<[(name: String, mimeType: String, data: Data)], HarnessFailure> {
         guard let value else {
             return .success([])
         }
         guard let items = value as? [[String: Any]], items.count <= maximumFiles else {
-            return .failure(HarnessFailure("files must be a list of at most \(maximumFiles) {name, mime_type, data} objects"))
+            return .failure(HarnessFailure(CoreL10n.message("diagnostic.Uploads.files.must.be.a.list.of.at.most.name.mime.type.data.objects", language: language, maximumFiles)))
+        }
+        func failure(_ index: Int, reason: String, retryInline: Bool = false) -> HarnessFailure {
+            let name = (items[index]["name"] as? String).flatMap { $0.isEmpty ? nil : fileName($0) } ?? "#\(index + 1)"
+            let detail = CoreL10n.Message(english: reason, localized: CoreL10n.diagnostic(reason, language: language))
+            return HarnessFailure(CoreL10n.message("uploads.attachmentFailure", language: language, name, detail), retryable: retryInline)
         }
         let sizeError = "Attachments are at most 40 MB per message."
-        let declaredBytes = items.reduce(0) { total, item in
-            total + (TransferRef(item["data"])?.bytes ?? 0)
-        }
-        guard declaredBytes <= maximumBytes else {
-            return .failure(HarnessFailure(sizeError))
+        var declaredBytes = 0
+        for (index, item) in items.enumerated() {
+            declaredBytes += TransferRef(item["data"])?.bytes ?? 0
+            if declaredBytes > maximumBytes {
+                return .failure(failure(index, reason: sizeError))
+            }
         }
         var files: [(name: String, mimeType: String, data: Data)] = []
-        var total = 0
-        for item in items {
-            if TransferRef.looksLikeRef(item["data"]), let ref = TransferRef(item["data"]), ref.bytes > maximumBytes - total {
-                return .failure(HarnessFailure(sizeError))
+        var remaining = maximumBytes
+        for (index, item) in items.enumerated() {
+            let ref = TransferRef(item["data"])
+            if let ref, ref.bytes > remaining {
+                return .failure(failure(index, reason: sizeError))
             }
-            guard item["data"] is String || item["data"] is [String: Any], case let .success(found) = FileTransfer.payload(item["data"], transfer: transfer, limit: maximumBytes), let data = found else {
-                return .failure(HarnessFailure("file data must be base64 or a transferred file"))
+            switch FileTransfer.payload(item["data"], transfer: transfer, limit: remaining) {
+            case let .success(data?):
+                guard data.count <= remaining else {
+                    return .failure(failure(index, reason: sizeError))
+                }
+                remaining -= data.count
+                files.append((item["name"] as? String ?? "file", item["mime_type"] as? String ?? "", data))
+            case .success(nil):
+                return .failure(failure(index, reason: "the attachment has no data"))
+            case let .failure(error):
+                return .failure(failure(index, reason: error.message, retryInline: ref != nil))
             }
-            total += data.count
-            guard total <= maximumBytes else {
-                return .failure(HarnessFailure(sizeError))
-            }
-            files.append((item["name"] as? String ?? "file", item["mime_type"] as? String ?? "", data))
         }
         return .success(files)
     }

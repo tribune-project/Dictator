@@ -67,7 +67,8 @@ public struct PluginManifest: Equatable {
                 return .failure(HarnessFailure("front matter line \"\(trimmed)\" needs key: value"))
             }
             let key = item[..<colon].trimmingCharacters(in: .whitespaces)
-            let value = unquote(item[item.index(after: colon)...].trimmingCharacters(in: .whitespaces))
+            let written = item[item.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            let value = !indented && key == "command" ? unquoteCommand(written) : unquote(written)
             if indented, section == "secrets" {
                 secrets.append(HarnessIntegration.Secret(name: key, reason: value))
             } else if indented, section == "commands" {
@@ -91,8 +92,7 @@ public struct PluginManifest: Equatable {
                 fields[key] = value
             }
         }
-        let body = lines[(end + 1)...].joined(separator: "\n")
-        let (guide, setup) = extractSetup(body)
+        let (guide, setup) = extractSetup(lines[(end + 1)...])
         guard let id = fields["id"]?.lowercased(), Integrations.validId(id) else {
             return .failure(HarnessFailure("id must be lowercase letters, digits and '-', up to 32 characters"))
         }
@@ -123,7 +123,8 @@ public struct PluginManifest: Equatable {
             lines.append("kind: \(kind.rawValue)")
         }
         if !command.isEmpty {
-            lines.append("command: \(command.map { $0.contains(" ") ? "\"\($0)\"" : $0 }.joined(separator: " "))")
+            let line = command.map { $0.contains(" ") ? "\"\($0)\"" : $0 }.joined(separator: " ")
+            lines.append("command: \(PluginManifest.unquoteCommand(line) == line ? line : "'\(line)'")")
         }
         if !secrets.isEmpty {
             lines.append("secrets:")
@@ -156,24 +157,24 @@ public struct PluginManifest: Equatable {
         return MacMCPServer(id: id, name: name, command: program, args: Array(command.dropFirst()), secrets: secrets.map(\.name), setupHint: guide)
     }
 
-    static func extractSetup(_ body: String) -> (guide: String, setup: String) {
-        var lines = body.components(separatedBy: "\n")
+    static func extractSetup(_ body: ArraySlice<String>) -> (guide: String, setup: String) {
+        var lines = body
         guard let start = lines.firstIndex(where: { line in
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             let fence = trimmed.prefix { $0 == "`" }
             return fence.count >= 3 && trimmed.dropFirst(fence.count).trimmingCharacters(in: .whitespaces) == setupFenceInfo
         }) else {
-            return (body.trimmingCharacters(in: .whitespacesAndNewlines), "")
+            return (body.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines), "")
         }
         let fence = String(lines[start].trimmingCharacters(in: .whitespaces).prefix { $0 == "`" })
-        let end = lines[(start + 1)...].firstIndex { $0.trimmingCharacters(in: .whitespaces) == fence } ?? lines.count
+        let end = lines[(start + 1)...].firstIndex { $0.trimmingCharacters(in: .whitespaces) == fence } ?? lines.endIndex
         let setup = lines[(start + 1) ..< end].joined(separator: "\n")
-        lines.removeSubrange(start ..< min(end + 1, lines.count))
+        lines.removeSubrange(start ..< min(end + 1, lines.endIndex))
         var heading = start - 1
-        while heading >= 0 && lines[heading].trimmingCharacters(in: .whitespaces).isEmpty {
+        while heading >= lines.startIndex && lines[heading].trimmingCharacters(in: .whitespaces).isEmpty {
             heading -= 1
         }
-        if heading >= 0, lines[heading].trimmingCharacters(in: .whitespaces).lowercased() == "## setup" {
+        if heading >= lines.startIndex, lines[heading].trimmingCharacters(in: .whitespaces).lowercased() == "## setup" {
             lines.removeSubrange(heading ..< start)
         }
         return (lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines), setup)
@@ -184,6 +185,13 @@ public struct PluginManifest: Equatable {
             return String(value.dropFirst().dropLast())
         }
         return value
+    }
+
+    static func unquoteCommand(_ value: String) -> String {
+        if let quote = value.first, value.dropFirst().dropLast().contains(quote) {
+            return value
+        }
+        return unquote(value)
     }
 
     public static func split(_ line: String) -> [String] {

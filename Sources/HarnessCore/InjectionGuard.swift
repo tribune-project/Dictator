@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import Network
 
 public struct GuardApproval: Equatable {
     public var kind: String
@@ -10,10 +11,12 @@ public struct GuardApproval: Equatable {
     public var chat: String?
     public var detail = ""
     public var alone = false
+    var botWebsite = false
+    var remembers = true
 
     public var confirmation: MacConfirmation {
         let subject = kind == "web" || kind == "network" ? key : nil
-        return MacConfirmation(script: "guard-\(kind)", title: title, text: text, subject: subject, remembers: kind != "combined")
+        return MacConfirmation(script: "guard-\(kind)", title: title, text: text, subject: subject, remembers: remembers && kind != "combined", botWebsite: botWebsite)
     }
 }
 
@@ -35,6 +38,9 @@ public struct EgressProcess: Equatable {
     public var label: String
     public var live: Bool
     public var fetchOnly: Bool
+    var liveWindows: [String]?
+    var outside = false
+    var update = false
 
     public init(window: String = "", known: Bool = true, label: String = "", live: Bool = false, fetchOnly: Bool = false) {
         self.window = window
@@ -88,6 +94,7 @@ public final class InjectionGuard: @unchecked Sendable {
     public static let taintedParameter = "_tainted"
     public static let saidParameter = "_said"
     public static let sourceParameter = "_source"
+    public static let hostRunParameter = "_hostrun"
     public static let fenceField = "fence"
 
     public static let unattributed = "unattributed-call"
@@ -134,6 +141,74 @@ public final class InjectionGuard: @unchecked Sendable {
     public var integrityBroken: () -> Bool = { false }
     public var publiclyKnown: ((URL) -> Bool)?
     public var maintenanceHosts: () -> [String] = { [] }
+    public static let updateHosts: Set<String> = ["github.com", "codeload.github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com", "raw.githubusercontent.com", "nodejs.org", "registry.npmjs.org", "hermes-assets.nousresearch.com", "pypi.org", "files.pythonhosted.org"]
+    public static let updateAddressLimit = 4096
+
+    private struct UpdateWindow {
+        var addresses: Set<String> = []
+        var reached: Set<String> = []
+    }
+
+    private var updateWindow: UpdateWindow?
+
+    public var isUpdateWindowOpen: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return updateWindow != nil
+    }
+
+    public func openUpdateWindow() {
+        lock.lock()
+        let fresh = updateWindow == nil
+        if fresh {
+            updateWindow = UpdateWindow()
+        }
+        lock.unlock()
+        if fresh {
+            log("Dictator's Hermes update started: until it ends, only its own programs may reach \(InjectionGuard.updateHosts.sorted().joined(separator: ", ")) and their addresses without asking")
+        }
+    }
+
+    public func closeUpdateWindow() {
+        lock.lock()
+        let was = updateWindow
+        updateWindow = nil
+        lock.unlock()
+        if was != nil {
+            log("Dictator's Hermes update ended; its hosts go through the guard again")
+        }
+    }
+
+    public func noteResolved(_ name: String, addresses: [String]) {
+        let host = name.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+        guard InjectionGuard.updateHosts.contains(host) else {
+            return
+        }
+        lock.lock()
+        if var window = updateWindow, window.addresses.count < InjectionGuard.updateAddressLimit {
+            window.addresses.formUnion(addresses.prefix(16).map { $0.lowercased() })
+            updateWindow = window
+        }
+        lock.unlock()
+    }
+
+    func updateReaches(_ host: String, process: EgressProcess?) -> Bool {
+        guard let process, process.known, process.update else {
+            return false
+        }
+        lock.lock()
+        guard var window = updateWindow, InjectionGuard.updateHosts.contains(host) || window.addresses.contains(host) else {
+            lock.unlock()
+            return false
+        }
+        let first = window.reached.insert(host).inserted
+        updateWindow = window
+        lock.unlock()
+        if first {
+            log("Dictator's Hermes update reached \(host) without asking: the update you started may use it until it ends")
+        }
+        return true
+    }
     public var onPersistDone: ((String, String) -> Void)?
 
     public func persistFinished(_ session: String, kind: String) {
@@ -258,6 +333,9 @@ public final class InjectionGuard: @unchecked Sendable {
         if process.known, process.window.isEmpty {
             return nil
         }
+        if process.known, process.window == InjectionGuard.ambiguousWindow {
+            return Window(id: process.window, session: InjectionGuard.unattributed, start: clock(), end: nil)
+        }
         guard process.live else {
             return nil
         }
@@ -269,6 +347,32 @@ public final class InjectionGuard: @unchecked Sendable {
         defer { lock.unlock() }
         let now = clock()
         return windows.last { window in window.end.map { now.timeIntervalSince($0) < InjectionGuard.lifetime } ?? true }
+    }
+
+    func liveWindowSessions(_ ids: [String]?) -> [String]? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let ids else {
+            return windows.isEmpty ? nil : windows.reversed().map(\.session)
+        }
+        guard !ids.isEmpty else {
+            return nil
+        }
+        let sessions = ids.compactMap { id in windows.last { $0.id == id }?.session }
+        return sessions.count == ids.count ? sessions : nil
+    }
+
+    func resolveOutsideCaller(_ process: EgressProcess) -> EgressProcess {
+        guard process.known, process.window.isEmpty, process.outside, process.live else {
+            return process
+        }
+        let tainted = liveWindowSessions(process.liveWindows)?.contains { isTainted($0) } ?? true
+        guard tainted else {
+            return process
+        }
+        var restricted = process
+        restricted.window = InjectionGuard.ambiguousWindow
+        return restricted
     }
 
     private func approve(_ approval: GuardApproval, silencing: Bool = true) -> Bool {
@@ -450,6 +554,10 @@ public final class InjectionGuard: @unchecked Sendable {
         let now = clock()
         let fresh = { (date: Date) in now.timeIntervalSince(date) < InjectionGuard.lifetime }
         return exposures.contains { fresh($0.value.touched) && ($0.value.tainted || InjectionGuard.triggeredByOthers($0.key)) } || activeOthers.values.contains(where: fresh) || scopes.values.contains { $0.active }
+    }
+
+    func couldBeUntrustedToolCaller() -> Bool {
+        taintedAnywhere() || outsideRecently() || latestWindow() != nil
     }
 
     public func noteActive(_ sessions: [String]) {
@@ -645,7 +753,7 @@ public final class InjectionGuard: @unchecked Sendable {
     }
 
     public static let publicReadLimit = 50
-    public static let publicReadPaging: Set<String> = ["before", "after", "oldest", "date"]
+    public static let publicReadPaging: Set<String> = ["before", "after", "oldest", "date", "since", "until", "types", "from", "forwarded", "forwarded_from"]
     public static let publicAudience = "public"
     public static let publicChatTypes: Set<String> = ["user", "bot", "group"]
     private var scopes: [String: PublicScope] = [:]
@@ -977,18 +1085,53 @@ public final class InjectionGuard: @unchecked Sendable {
         if service == "telegram", tool.hasPrefix("addon_") {
             return tool == "addon_capabilities"
         }
+        if service == "telegram", LockdownPolicy.screenChanges.contains(tool) || LockdownPolicy.shortcutChanges.contains(tool) {
+            return false
+        }
         guard let allowed = othersAllowed[service] else {
             return false
         }
         return allowed.map { $0.contains(tool) } ?? true
     }
 
+    public static let hostRunningTools: [String: Set<String>] = [
+        "macmcp": ["claude_code"],
+    ]
+
+    public static func runsOnHost(service: String, tool: String) -> Bool {
+        return hostRunningTools[service]?.contains(tool) ?? false
+    }
+
+    public static let hostTrustTools: [String: Set<String>] = [
+        "macmcp": ["claude_code", "call_mac_tool"],
+    ]
+
+    public static func needsHostTrust(service: String, tool: String) -> Bool {
+        return hostTrustTools[service]?.contains(tool) ?? false
+    }
+
+    public func hostRunTrust(sessions: [String]) -> ClaudeCodeTrust {
+        let found = sessions.map { hostRunTrust(session: $0) }
+        if found.isEmpty || found.contains(.filesOnly) {
+            return .filesOnly
+        }
+        return found.contains(.asked) ? .asked : .owner
+    }
+
+    public func hostRunTrust(session: String?) -> ClaudeCodeTrust {
+        guard let session, session != InjectionGuard.unattributed else {
+            return .filesOnly
+        }
+        let seen = exposure(session)
+        return isTainted(session) || seen?.readOutside == true || seen?.untrusted == true ? .asked : .owner
+    }
+
     public static let persistingTools: [String: Set<String>] = [
         "memory": ["remember", "update_memory", "forget"],
         "tasks": ["create_hook", "update_hook", "watch_chat", "schedule_task", "set_timer", "update_automation", "mission_create", "mission_update", "create_agent", "update_agent", "add_agent_to_chat", "create_group", "update_group", "start_background_task", "delegate_to_agent"],
-        "harness": ["add_vm_server", "install_packages", "set_internet", "set_model", "set_vm_resources", "remove_mac_server", "remove_vm_server", "set_mac_server_enabled", "block_chat"],
+        "harness": ["add_vm_server", "install_packages", "set_internet", "set_model", "set_vm_resources", "remove_mac_server", "remove_vm_server", "set_mac_server_enabled", "block_chat", DesignTools.changeDesign],
         "plugins": ["install_plugin", "connect", "create_plugin"],
-        "telegram": ["addon_rollback", "addon_set_enabled", "addon_remove", "addon_request_permission"],
+        "telegram": ["addon_rollback", "addon_set_enabled", "addon_remove", "addon_request_permission", "save_shortcut", "pin_shortcut", "run_shortcut"],
     ]
 
     public static let builtinAliases = ["cronjob": "cronjob_manage", "process": "process_manage", "todo": "todo_list", "todos": "todo_list"]
@@ -1273,6 +1416,9 @@ public final class InjectionGuard: @unchecked Sendable {
 
     public func builtin(session: String?, scope: String? = nil, tool rawTool: String, arguments: [String: Any], callId: String = "") -> String? {
         let tool = InjectionGuard.builtinName(rawTool)
+        if GuestGuardPlugin.leftToDictator(tool: tool, arguments: arguments) {
+            return nil
+        }
         noteCommandRead(session, tool, public: InjectionGuard.commandPublicBuiltins.contains(tool))
         let refusal = decideBuiltin(session: session, scope: scope, tool: tool, arguments: arguments, callId: callId)
         guard refusal == nil else {
@@ -1351,8 +1497,12 @@ public final class InjectionGuard: @unchecked Sendable {
         return "\(what) wasn't asked about: an earlier approval in this conversation was left unanswered or declined, so nothing more is asked until the user writes again. This is not a refusal of this request. Do what you can without it, then tell the user in one line what you want to do so they can approve it after they reply."
     }
 
+    static func untraced(_ what: String) -> String {
+        return "Dictator couldn't tell which conversation made this \(what) call while text from an incoming message may still be at work, so it is turned off for this call to keep the user's data safe. This is not the user's refusal and not one of their settings. Do without it, then tell the user in one line what you wanted to do and that Dictator couldn't confirm the request came from their own chat."
+    }
+
     static func unanswered(_ tool: String) -> String {
-        return "\(tool) was not allowed this time (no answer from the user). Don't retry it now. read_file and search_files still work for reading files, so answer that way or from what you already have if you can; only if that's impossible, tell the user in one line what you wanted to do with \(tool), so they can approve it after they reply."
+        return "\(tool) was not allowed this time (no answer from the user). Don't retry it now. read_file and search_files still work for reading files, so answer that way or from what you already have if you can; only if that's impossible, tell the user in one line what you wanted to do with \(tool), so they can approve it after they reply. A missed prompt is not a refusal: when the user asks you to try again, try once more."
     }
 
     static func persistName(tool: String, arguments: [String: Any]) -> String {
@@ -1481,6 +1631,21 @@ public final class InjectionGuard: @unchecked Sendable {
         return allowed
     }
 
+    private func recentlyDeclined(_ key: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let known = builtinDecisions[key], !known.allowed else {
+            return false
+        }
+        return clock().timeIntervalSince(known.at) < InjectionGuard.builtinDeclineLifetime
+    }
+
+    private func rememberDecline(_ key: String, generation: Int) {
+        lock.lock()
+        builtinDecisions[key] = BuiltinDecision(allowed: false, at: clock(), generation: generation, reasked: false)
+        lock.unlock()
+    }
+
     public func approvedKinds(_ session: String) -> Set<String> {
         lock.lock()
         defer { lock.unlock() }
@@ -1491,7 +1656,7 @@ public final class InjectionGuard: @unchecked Sendable {
             if rest.hasPrefix("persist:") {
                 kinds.insert("hermes/" + rest.dropFirst("persist:".count))
             } else if rest.hasPrefix("router:") {
-                kinds.insert(String(rest.dropFirst("router:".count)))
+                kinds.insert(String(rest.dropFirst("router:".count).prefix { $0 != "|" }))
             }
         }
         return kinds
@@ -1537,7 +1702,7 @@ public final class InjectionGuard: @unchecked Sendable {
         return shortened(text, 80)
     }
 
-    public func check(session: String?, chat: String?, service: String, tool: String, body: Data) -> ToolReply? {
+    public func check(session: String?, chat: String?, service: String, tool: String, body: Data, botWebsite: Bool = false) -> ToolReply? {
         if service == "telegram", tool == "batch",
            let calls = ToolSchemas.lenient(ToolArguments(body).object, tool: tool)["calls"] as? [Any],
            calls.contains(where: { call in
@@ -1551,15 +1716,28 @@ public final class InjectionGuard: @unchecked Sendable {
             log("\(session ?? "?") may be answered in a chat others read, so \(service)/\(tool) was refused")
             return .fail("This answer may be posted in a chat other people read, so only reading Telegram, the web and attached media is allowed here; \(service)/\(tool) is turned off.")
         }
+        if session == ProxyServer.unidentifiedCaller, !InjectionGuard.othersMayUse(service: service, tool: tool) {
+            log("a call Dictator couldn't trace to a conversation came while an incoming message may still be at work, so \(service)/\(tool) was refused")
+            return .fail(InjectionGuard.untraced("\(service)/\(tool)"))
+        }
         if InjectionGuard.triggeredByOthers(session), !InjectionGuard.othersMayUse(service: service, tool: tool) {
             log("\(session ?? "?") was started by an incoming message, so \(service)/\(tool) was refused")
             return .fail("This conversation was started by an incoming message, so \(service)/\(tool) is turned off here to keep the user's data safe. Do without it and report what you found; the user can do it from their own chat.")
+        }
+        if session == InjectionGuard.unattributed, !InjectionGuard.othersMayUse(service: service, tool: tool),
+           ToolCallScope.current?.windowlessTaint ?? couldBeUntrustedToolCaller() {
+            log("a call Dictator couldn't tie to a conversation came while an incoming message may still be at work, so \(service)/\(tool) was refused")
+            return .fail(InjectionGuard.untraced("\(service)/\(tool)"))
         }
         if isGuest(session), !InjectionGuard.publicMayUse(service: service, tool: tool) {
             log("\(session ?? "?") answers in a chat others read, so \(service)/\(tool) was refused")
             return .fail("This answer goes into a chat other people read, so only reading that chat, its attached images and the web is allowed here; \(service)/\(tool) is turned off. Answer without it.")
         }
         noteCommandRead(session, "\(service)/\(tool)", public: InjectionGuard.commandPublicTools[service]?.contains(tool) ?? false)
+        if InjectionGuard.runsOnHost(service: service, tool: tool), hostRunTrust(session: session) != .owner, let session, unattended(session) {
+            log("\(session) is an evaluation chat, so \(service)/\(tool) was refused without asking")
+            return .fail("\(service)/\(tool) runs programs on the user's Mac and isn't available in this conversation.")
+        }
         let persisting = InjectionGuard.persistingTools[service]?.contains(tool) ?? false
         guard let session, session == InjectionGuard.unattributed || isTainted(session) || (persisting && exposure(session)?.readOutside == true) else {
             if persisting, let session {
@@ -1576,19 +1754,36 @@ public final class InjectionGuard: @unchecked Sendable {
             guard let url = WebToolHandler.url(address), let host = InjectionGuard.host(url.absoluteString) else {
                 return .fail("Web tools open only public http(s) addresses without a user name or password in them.")
             }
-            return openWeb(session: session, chat: chat, url: url, host: host)
+            return openWeb(session: session, chat: chat, url: url, host: host, botWebsite: botWebsite)
         }
         if let tools = InjectionGuard.persistingTools[service], tools.contains(tool) {
+            var exact = ""
+            if service == "harness", tool == "install_packages" {
+                switch ToolboxExtras.requested(arguments.object) {
+                case let .failure(problem):
+                    return .fail(problem.message)
+                case let .success(extras):
+                    exact = "|" + extras.requestFingerprint
+                }
+            }
             let detail = InjectionGuard.describe(service: service, tool: tool, arguments: arguments)
             let attributed = session != InjectionGuard.unattributed
-            let decisionKey = attributed ? session + "|router:" + service + "/" + tool : nil
+            let toolKey = attributed ? session + "|router:" + service + "/" + tool : nil
+            if !exact.isEmpty, let toolKey, recentlyDeclined(toolKey) {
+                log("the user didn't allow \(session) to use \(service)/\(tool) a moment ago")
+                return .fail("The user didn't allow \(service)/\(tool) from this conversation. Don't retry it; tell the user what you wanted to do.")
+            }
+            let decisionKey = toolKey.map { $0 + exact }
             let generation = attributed ? (exposure(session)?.outsideGeneration ?? 0) : 0
             let allowed = conversationAnswer(decisionKey: decisionKey, generation: generation, window: InjectionGuard.lifetime, holdingSilence: false) { reask in
                 var text = CoreL10n.tr("injectionGuard.confirm.change.description", CoreL10n.argument(detail.text))
                 if reask {
                     text += "\n\n" + CoreL10n.tr("injectionGuard.builtin.again")
                 }
-                return GuardApproval(kind: "\(service)/\(tool)", key: decisionKey.map { $0 + "|g\(generation)" } ?? InjectionGuard.digest(body), title: detail.title, text: text, session: session, chat: chat, detail: InjectionGuard.shortened(detail.text, 160))
+                return GuardApproval(kind: "\(service)/\(tool)", key: decisionKey.map { $0 + "|g\(generation)" } ?? InjectionGuard.digest(body), title: detail.title, text: text, session: session, chat: chat, detail: exact.isEmpty ? InjectionGuard.shortened(detail.text, 160) : detail.text)
+            }
+            if allowed == false, !exact.isEmpty, let toolKey {
+                rememberDecline(toolKey, generation: generation)
             }
             switch allowed {
             case true:
@@ -1630,7 +1825,7 @@ public final class InjectionGuard: @unchecked Sendable {
         return false
     }
 
-    private func openWeb(session: String, chat: String?, url: URL, host: String) -> ToolReply? {
+    private func openWeb(session: String, chat: String?, url: URL, host: String, botWebsite: Bool) -> ToolReply? {
         let known = exposure(session)
         let exact = InjectionGuard.strict(url.absoluteString)
         let restricted = isRestricted(session)
@@ -1648,12 +1843,14 @@ public final class InjectionGuard: @unchecked Sendable {
         if !restricted, indexed(session: session, url: url, exact: exact) {
             return nil
         }
-        let approval: GuardApproval
+        var approval: GuardApproval
         if perAddress {
             approval = GuardApproval(kind: "web", key: exact, title: CoreL10n.tr("injectionGuard.let.the.agent.open", CoreL10n.argument(host)), text: CoreL10n.tr("injectionGuard.confirm.web.exact", CoreL10n.argument(url.absoluteString)), session: session, chat: chat, alone: true)
         } else {
             approval = GuardApproval(kind: "web", key: "host:" + host, title: CoreL10n.tr("injectionGuard.let.the.agent.open", CoreL10n.argument(InjectionGuard.shown(url))), text: CoreL10n.tr("injectionGuard.confirm.web.host", CoreL10n.argument(host)), session: session, chat: chat, detail: InjectionGuard.shown(url))
         }
+        approval.botWebsite = botWebsite
+        approval.alone = approval.alone || approval.botWebsite
         switch answer(approval) {
         case true:
             if session != InjectionGuard.unattributed {
@@ -1676,7 +1873,7 @@ public final class InjectionGuard: @unchecked Sendable {
         return .fail("The user didn't allow opening \(host) from this conversation. Don't try another address for the same thing; tell the user what you wanted to open and why.")
     }
 
-    public func redirect(session: String, chat: String?, tool: String, from origin: URL?, to target: URL) -> Bool {
+    public func redirect(session: String, chat: String?, tool: String, from origin: URL?, to target: URL, botWebsite: Bool = false) -> Bool {
         guard let host = InjectionGuard.host(target.absoluteString) else {
             return false
         }
@@ -1691,7 +1888,7 @@ public final class InjectionGuard: @unchecked Sendable {
         if let known, known.hosts.contains(host) || known.grantedHosts.contains(host) || known.network.contains(where: { InjectionGuard.covers($0, host) }) || known.granted.contains(exact) || known.trusted.contains(exact) {
             return true
         }
-        let approval = GuardApproval(kind: "web", key: "host:" + host, title: CoreL10n.tr("injectionGuard.let.the.agent.open", CoreL10n.argument(InjectionGuard.shown(target))), text: CoreL10n.tr("injectionGuard.confirm.web.redirect", CoreL10n.argument(host)), session: session, chat: chat)
+        let approval = GuardApproval(kind: "web", key: "host:" + host, title: CoreL10n.tr("injectionGuard.let.the.agent.open", CoreL10n.argument(InjectionGuard.shown(target))), text: CoreL10n.tr("injectionGuard.confirm.web.redirect", CoreL10n.argument(host)), session: session, chat: chat, alone: botWebsite, botWebsite: botWebsite)
         guard answer(approval) == true else {
             log("\(session): a page sent the agent on to \(host); the user didn't allow it")
             return false
@@ -1736,6 +1933,47 @@ public final class InjectionGuard: @unchecked Sendable {
         return UInt32(bigEndian: address.s_addr) >> 24 == 127
     }
 
+    public static func isLocalNetworkAddress(_ host: String) -> Bool {
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        if parts.count == 4, parts.allSatisfy({ (1...3).contains($0.count) && $0.allSatisfy { $0.isASCII && $0.isNumber } }) {
+            let octets = parts.compactMap { Int($0) }
+            return octets.count == 4 && octets.allSatisfy { $0 <= 255 } && isLocalIPv4(octets)
+        }
+        guard host.contains(":"), let address = IPv6Address(host) else {
+            return false
+        }
+        let bytes = [UInt8](address.rawValue)
+        guard bytes.count == 16 else {
+            return false
+        }
+        if bytes.allSatisfy({ $0 == 0 }) || bytes[0] & 0xFE == 0xFC || bytes[0] == 0xFF || (bytes[0] == 0xFE && bytes[1] & 0xC0 == 0x80) {
+            return true
+        }
+        if bytes[0..<10].allSatisfy({ $0 == 0 }), bytes[10] == 0xFF, bytes[11] == 0xFF {
+            return isLocalIPv4(bytes[12..<16].map { Int($0) })
+        }
+        return bytes[0..<15].allSatisfy { $0 == 0 } && bytes[15] == 1
+    }
+
+    private static func isLocalIPv4(_ octets: [Int]) -> Bool {
+        switch octets[0] {
+        case 0, 10, 127, 224...255:
+            return true
+        case 100:
+            return octets[1] & 0xC0 == 64
+        case 169:
+            return octets[1] == 254
+        case 172:
+            return octets[1] & 0xF0 == 16
+        case 192:
+            return octets[1] == 168 || (octets[1] == 0 && octets[2] == 0)
+        case 198:
+            return octets[1] & 0xFE == 18
+        default:
+            return false
+        }
+    }
+
     public static let gitHosts = ["github.com", "gitlab.com", "bitbucket.org", "codeberg.org"]
     public static let developerHosts = ["github.com", "githubusercontent.com", "codeload.github.com", "gitlab.com", "bitbucket.org", "codeberg.org", "pypi.org", "pythonhosted.org", "registry.npmjs.org", "registry.yarnpkg.com", "crates.io", "static.rust-lang.org", "proxy.golang.org", "sum.golang.org", "deb.debian.org", "security.debian.org", "deb.nodesource.com", "dl.google.com"]
     public static let developerUploads = ["gist.github.com", "api.github.com", "uploads.github.com", "gist.githubusercontent.com", "upload.pypi.org"]
@@ -1769,7 +2007,7 @@ public final class InjectionGuard: @unchecked Sendable {
     private var modelCatalogLoggedAt: Date?
     private var backgroundLoggedAt: [String: Date] = [:]
 
-    public func egress(host rawHost: String, port: Int, dns: Bool, running: [String], process: EgressProcess? = nil) -> Bool {
+    public func egress(host rawHost: String, port: Int, dns: Bool, running: [String], process origin: EgressProcess? = nil) -> Bool {
         let host = rawHost.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ". "))
         if InjectionGuard.covers("openrouter.ai", host) {
             lock.lock()
@@ -1787,14 +2025,27 @@ public final class InjectionGuard: @unchecked Sendable {
         guard !host.isEmpty else {
             return true
         }
+        let local = InjectionGuard.isLocalNetworkAddress(host)
+        var process = origin.map(resolveOutsideCaller)
+        if !local, updateReaches(host, process: process) {
+            return true
+        }
+        if process?.update == true {
+            process?.window = InjectionGuard.ambiguousWindow
+        }
+        if !local, let process, process.known, process.outside, process.window.isEmpty {
+            return true
+        }
         let tainted = running.filter { isTainted($0) }
         let unclaimed = tainted.isEmpty && running.isEmpty && (outsideRecently() || taintedAnywhere())
         let window = process.flatMap { programWindow($0, running: running) }
-        if window == nil, maintenanceHosts().contains(where: { InjectionGuard.covers($0, host) }) {
+        if !local, window == nil, maintenanceHosts().contains(where: { InjectionGuard.covers($0, host) }) {
             log("Dictator's own update reached \(host):\(port) without asking")
             return true
         }
-        if (process?.fetchOnly == true && InjectionGuard.gitHosts.contains(where: { InjectionGuard.covers($0, host) })) || InjectionGuard.isDeveloperHost(host) {
+        let fetchingFromGitHost = process?.fetchOnly == true && InjectionGuard.gitHosts.contains(where: { InjectionGuard.covers($0, host) })
+        let taintedContext = !tainted.isEmpty || unclaimed || window != nil
+        if !local, fetchingFromGitHost || (!taintedContext && InjectionGuard.isDeveloperHost(host)) {
             lock.lock()
             let now = clock()
             let shouldLog = backgroundLoggedAt["dev:" + host].map { now.timeIntervalSince($0) >= 300 } ?? true
@@ -1814,6 +2065,8 @@ public final class InjectionGuard: @unchecked Sendable {
             program = process.label.isEmpty ? "?" : String(process.label.prefix(120))
         } else if let chosen = tainted.first(where: InjectionGuard.triggeredByOthers) ?? tainted.first(where: { !isGuest($0) }) ?? tainted.first ?? (unclaimed ? InjectionGuard.unattributed : nil) {
             session = chosen
+        } else if local {
+            session = running.count == 1 ? running[0] : InjectionGuard.unattributed
         } else {
             if running.count == 1, let only = running.first, !InjectionGuard.isLoopback(host), !InjectionGuard.downloadOnly.contains(host), exposure(only)?.readOutside != true {
                 noteOutside(only, privateData: false, untrusted: false, because: "vm/egress to \(host)")
@@ -1850,8 +2103,11 @@ public final class InjectionGuard: @unchecked Sendable {
             return false
         }
         let suffix = port == 443 || port == 80 || dns ? "" : ":\(port)"
-        let reason = program.map { (InjectionGuard.isHermesProcess($0) ? CoreL10n.tr("injectionGuard.confirm.network.hermes") + "\n\n" : "") + CoreL10n.tr("injectionGuard.confirm.network.program", CoreL10n.argument(host), CoreL10n.argument(suffix), CoreL10n.argument($0)) } ?? (session == InjectionGuard.unattributed ? CoreL10n.tr(running.isEmpty ? "injectionGuard.confirm.network.detached" : "injectionGuard.confirm.network.recent", CoreL10n.argument(host), CoreL10n.argument(suffix)) : guest ? CoreL10n.tr("injectionGuard.confirm.network.guest", CoreL10n.argument(host), CoreL10n.argument(suffix)) : CoreL10n.tr("injectionGuard.confirm.network.description", CoreL10n.argument(host), CoreL10n.argument(suffix)))
-        let approval = GuardApproval(kind: "network", key: host, title: CoreL10n.tr("injectionGuard.let.the.agent.s.computer.connect.to", CoreL10n.argument(host)), text: reason, session: shown, chat: shown, alone: true)
+        let updateNote = isUpdateWindowOpen && InjectionGuard.updateHosts.contains(host) ? CoreL10n.tr("injectionGuard.confirm.network.update", CoreL10n.argument(host)) + "\n\n" : ""
+        let reason = updateNote + (program.map { (InjectionGuard.isHermesProcess($0) ? CoreL10n.tr("injectionGuard.confirm.network.hermes") + "\n\n" : "") + CoreL10n.tr("injectionGuard.confirm.network.program", CoreL10n.argument(host), CoreL10n.argument(suffix), CoreL10n.argument($0)) } ?? (session == InjectionGuard.unattributed ? CoreL10n.tr(running.isEmpty ? "injectionGuard.confirm.network.detached" : "injectionGuard.confirm.network.recent", CoreL10n.argument(host), CoreL10n.argument(suffix)) : guest ? CoreL10n.tr("injectionGuard.confirm.network.guest", CoreL10n.argument(host), CoreL10n.argument(suffix)) : CoreL10n.tr("injectionGuard.confirm.network.description", CoreL10n.argument(host), CoreL10n.argument(suffix))))
+        let attributed = process.map { $0.known && !$0.window.isEmpty && $0.window != InjectionGuard.ambiguousWindow && $0.window == window?.id } ?? false
+        let paired = TelegramBotRunner.isOwnerSession(session) && (attributed || (process?.window != InjectionGuard.ambiguousWindow && Set(running) == [session]))
+        let approval = GuardApproval(kind: "network", key: host, title: CoreL10n.tr("injectionGuard.let.the.agent.s.computer.connect.to", CoreL10n.argument(host)), text: reason, session: shown, chat: shown, alone: true, botWebsite: paired, remembers: !taintedContext)
         if dns {
             let key = shown + "|" + host
             lock.lock()
@@ -1876,7 +2132,7 @@ public final class InjectionGuard: @unchecked Sendable {
             }
             return false
         }
-        if approve(approval) {
+        if approve(approval, silencing: false) {
             if let grantee, grantee != InjectionGuard.unattributed {
                 _ = update(grantee) { $0.network.insert(host) }
             } else if session == InjectionGuard.unattributed {
@@ -1897,7 +2153,10 @@ public final class InjectionGuard: @unchecked Sendable {
         case ("tasks", _):
             return (CoreL10n.tr("injectionGuard.let.the.agent.set.up", CoreL10n.argument(tool.replacingOccurrences(of: "_", with: " "))), CoreL10n.tr("injectionGuard.setup.continuing", tool.replacingOccurrences(of: "_", with: " ")))
         case ("harness", "install_packages"):
-            return (CoreL10n.tr("injectionGuard.let.the.agent.install.packages"), CoreL10n.tr("injectionGuard.it.wants.to.install.into.its.vm", CoreL10n.argument(shortened(arguments.string("packages"), 200))))
+            let requested = (try? ToolboxExtras.requested(arguments.object).get())?.requestDescription ?? ""
+            return (CoreL10n.tr("injectionGuard.let.the.agent.install.packages"), CoreL10n.tr("injectionGuard.it.wants.to.install.into.its.vm", CoreL10n.argument(requested)))
+        case ("harness", DesignTools.changeDesign):
+            return (CoreL10n.tr("injectionGuard.let.the.agent.change.a.screen"), CoreL10n.tr("injectionGuard.it.wants.to.change.a.screen", CoreL10n.argument(shortened(arguments.string("request"), 200))))
         case ("harness", _):
             return (CoreL10n.tr("injectionGuard.let.the.agent.add.a.server"), CoreL10n.tr("injectionGuard.it.wants.to.add.a.tool.server.to"))
         default:

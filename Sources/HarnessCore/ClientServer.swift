@@ -48,6 +48,8 @@ public struct ClientHooks {
     public var setLockdown: (Bool) -> Result<Bool, HarnessFailure> = { _ in .failure(HarnessFailure("Lockdown Mode can't be changed in this mode")) }
     public var permissionFiles: () -> PermissionFiles? = { nil }
     public var confirm: (MacConfirmation) -> Bool = { _ in false }
+    public var isTelegramApp: (Int32) -> Bool = { ClientPeer.isTelegramApp($0) }
+    public var permissionsChanged: () -> Void = {}
 
     public init(
         link: @escaping () -> AgentLink?,
@@ -76,6 +78,8 @@ public final class ClientServer {
     let automations: Automations?
     let agents: CustomAgents?
     let integrations: Integrations?
+    var accountMemories: AccountMemories?
+    var commandAccount: (String) -> String? = { TelegramAccount.id($0) }
     let memory: UserMemory?
     let deepMemory: DeepMemory?
     let appUsage: UsageLog?
@@ -134,8 +138,7 @@ public final class ClientServer {
         self.init(socketURL: socketURL, hooks: ClientHooks(link: { link }, status: { ["model": model] }), journal: journal, broker: broker)
     }
 
-    public func start() throws {
-        let path = socketURL.path
+    static func listen(path: String) throws -> Int32 {
         unlink(path)
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw HarnessError.virtualMachine("socket() failed: \(errno)") }
@@ -153,11 +156,17 @@ public final class ClientServer {
         let bound = withUnsafePointer(to: &address) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
         }
-        guard bound == 0, listen(fd, 16) == 0 else {
+        guard bound == 0, Darwin.listen(fd, 16) == 0 else {
             close(fd)
             throw HarnessError.virtualMachine("cannot listen on \(path): \(String(cString: strerror(errno)))")
         }
         chmod(path, 0o600)
+        return fd
+    }
+
+    public func start() throws {
+        let path = socketURL.path
+        let fd = try ClientServer.listen(path: path)
         listenFd = fd
         Thread.detachNewThread { [weak self] in
             self?.acceptLoop(fd)
@@ -237,15 +246,29 @@ public final class ClientServer {
         return TransferDeclaration.parse(declared).flatMap { transfer.resolveResult(result, declarations: $0) }
     }
 
+    private static let chatRoutes: Set<String> = ["/v1/message", "/v1/cancel", "/v1/compact", "/v1/reset", "/v1/turns", "/v1/turns/queue", "/v1/turns/change", "/v1/turns/ack", "/v1/goals", "/v1/groups/message", "/v1/groups/reset", "/v1/groups/cancel", "/v1/groups/compact"]
+
     public func handle(_ request: HTTPRequest, writer: SocketWriter) {
+        if let owner = request.header("X-Telegram-Account"), Self.chatRoutes.contains(request.path) {
+            let body = (try? JSONSerialization.jsonObject(with: request.body)) as? [String: Any]
+            let chat = Self.chatId(body?["chat"]) ?? URLComponents(string: request.target)?.queryItems?.first(where: { $0.name == "chat" })?.value
+            if let chat, !TaskToolHandler.sameAccount(chat, owner) {
+                writer.respondJSON(status: 404, ["error": "Unknown conversation"])
+                return
+            }
+        }
         if handleSetup(request, writer: writer) || handlePermissionChange(request, writer: writer) || handleGroupTurn(request, writer: writer) || handleGroups(request, writer: writer) || handleWorkspace(request, writer: writer) || handleAppHooks(request, writer: writer) || handleDictation(request, writer: writer) {
             return
         }
         switch (request.method, request.path) {
         case ("GET", "/v1/status"):
             var status = hooks.status()
+            if let account = request.header("X-Telegram-Account"), let store = accountMemories?.store(chat: account) {
+                status["learnUsage"] = store.usage.isEnabled
+            }
             if let appHooks {
-                status["hooks"] = hooks.lockdown() ? 0 : appHooks.activeCount
+                let owner = request.header("X-Telegram-Account") ?? memory?.bindDefaultAccount(nil)
+                status["hooks"] = hooks.lockdown() ? 0 : appHooks.all.filter { !$0.paused && TaskToolHandler.sameAccount($0.reportTo, owner) }.count
                 status["hooksVersion"] = appHooks.stamp
             }
             let phaseReady = (status["phase"] as? String).map { $0 == HarnessPhase.ready.rawValue } ?? true
@@ -409,13 +432,15 @@ public final class ClientServer {
             writer.respondJSON(status: 200, ["changed": changed])
         case ("GET", "/v1/turns"):
             let chat = request.query.flatMap { URLComponents(string: "?" + $0)?.queryItems?.first(where: { $0.name == "chat" })?.value }
-            let live = liveTurns.turns(chat: chat)
+            let owner = request.header("X-Telegram-Account") ?? memory?.bindDefaultAccount(nil)
+            func belongs(_ key: String) -> Bool { owner == nil || TaskToolHandler.sameAccount(key, owner) }
+            let live = liveTurns.turns(chat: chat).filter { belongs($0.chat) }
             var ids = Set(live.map(\.id))
             var listed = live.map(\.json)
-            for receipt in tasks?.queuedTurnReceipts(chat: chat) ?? [] where ids.insert(receipt.id).inserted {
+            for receipt in tasks?.queuedTurnReceipts(chat: chat) ?? [] where belongs(receipt.chat) && ids.insert(receipt.id).inserted {
                 listed.append(receipt.json)
             }
-            for entry in hooks.pending?.all ?? [] where chat == nil || entry.chat == chat {
+            for entry in hooks.pending?.all ?? [] where belongs(entry.chat) && (chat == nil || entry.chat == chat) {
                 if let id = entry.turn, let token = entry.clientTurn, ids.insert(id).inserted {
                     listed.append(["turn": id, "client_turn": token, "state": "saved"])
                 }
@@ -435,10 +460,14 @@ public final class ClientServer {
                 return
             }
             if let turn = liveTurns.turn(id) {
+                if let owner = request.header("X-Telegram-Account"), !TaskToolHandler.sameAccount(turn.chat, owner) {
+                    writer.respondJSON(status: 404, ["error": "Unknown turn"])
+                    return
+                }
                 writer.writeHead(status: 200, headers: [("Content-Type", "application/x-ndjson")], contentLength: nil)
                 journal.log("client", "chat \(turn.chat): Telegram reattached to its \(turn.state.rawValue) turn")
                 turn.attach(writer, afterText: (object["after_text"] as? NSNumber)?.intValue ?? 0, afterEvents: (object["after_events"] as? NSNumber)?.intValue ?? 0)
-            } else if hooks.pending?.entry(turn: id) != nil {
+            } else if let entry = hooks.pending?.entry(turn: id), request.header("X-Telegram-Account").map({ TaskToolHandler.sameAccount(entry.chat, $0) }) ?? true {
                 writer.writeHead(status: 200, headers: [("Content-Type", "application/x-ndjson")], contentLength: nil)
                 writer.writeLine(["turn": id, "state": LiveTurn.State.saved.rawValue])
                 writer.writeLine(["reply": ClientServer.interruptedReply])
@@ -457,7 +486,9 @@ public final class ClientServer {
                 return
             }
             let object = (try? JSONSerialization.jsonObject(with: request.body)) as? [String: Any] ?? [:]
-            let (status, body) = request.path == "/v1/confirm" ? desk.confirm(object) : desk.resolve(object)
+            var entry = object
+            entry["account"] = request.header("X-Telegram-Account") ?? memory?.bindDefaultAccount(nil)
+            let (status, body) = request.path == "/v1/confirm" ? desk.confirm(entry) : desk.resolve(entry)
             writer.respondJSON(status: status, body)
         case ("POST", "/v1/cancel"):
             guard let object = (try? JSONSerialization.jsonObject(with: request.body)) as? [String: Any],
@@ -467,7 +498,7 @@ public final class ClientServer {
             }
             var key = chat
             if let reference = object["agent"], !(reference is NSNull), let agent = agents?.find(reference) {
-                key = agent.chatKey
+                key = agent.session(in: chat)
             }
             loops?.stopRunning(session: key)
             let stopped = hooks.link()?.cancel(chat: key, dropQueued: true) ?? false
@@ -609,7 +640,7 @@ public final class ClientServer {
             }
             var key = chat
             if let reference = object["agent"], !(reference is NSNull), let agent = agents?.find(reference) {
-                key = agent.chatKey
+                key = agent.session(in: chat)
             }
             do {
                 writer.respondJSON(status: 200, ["summary": try link.compact(chat: key, history: ChatTurn.list(object["history"]))])
@@ -663,7 +694,7 @@ public final class ClientServer {
             liveTurns.discardQueued(chat: chat)
             tasks?.acknowledgeQueuedTurns(chat: chat, ids: nil)
             if let reference = object["agent"], !(reference is NSNull), let agent = agents?.find(reference) {
-                hooks.link()?.reset(chat: agent.chatKey)
+                hooks.link()?.reset(chat: agent.session(in: chat))
             } else {
                 hooks.link()?.reset(chat: chat)
             }
@@ -721,7 +752,7 @@ public final class ClientServer {
         let forwarded = object["forwarded"] as? Bool == true
         let words = ClientServer.guardWords(object["own"], typed: text, transcript: transcript, forwarded: forwarded)
         var attached = false
-        switch UploadStore.parse(object["files"], transfer: transfer) {
+        switch UploadStore.parse(object["files"], transfer: transfer, language: object["ui_language"] as? String) {
         case let .success(files) where !files.isEmpty:
             attached = true
             guard let uploads else {
@@ -740,19 +771,18 @@ public final class ClientServer {
         case .success:
             break
         case let .failure(error):
-            writer.respondJSON(status: 413, ["error": error.message])
+            writer.respondJSON(status: 413, ["error": error.localizedMessage, "retry_inline": error.retryable])
             return
         }
         guard !text.isEmpty else {
             writer.respondJSON(status: 400, ["error": "expected {\"chat\": <id>, \"text\": <message>} or an \"audio\" field"])
             return
         }
-        let goalCommand = GoalCommand.parse(text)
-        let goalContext = GoalCommand.context(text)
-        var settingGoal: (condition: String, turns: Int, seconds: Int)?
+        let (goalCommand, planTask) = ClientServer.goalOrPlan(text)
+        var settingGoal: (condition: String, turns: Int, seconds: Int, context: String)?
         switch goalCommand {
         case let .set(condition, turns, seconds)? where !temporary && goals != nil:
-            settingGoal = (condition, turns, seconds)
+            settingGoal = (condition, turns, seconds, GoalCommand.context(text))
         case .some:
             let reply = temporary ? ChatGoals.temporaryRefusal : goalReply(goalCommand!, chat: chat)
             if object["stream"] as? Bool == true {
@@ -781,7 +811,7 @@ public final class ClientServer {
                     }
                     return
                 }
-            } else if object["stream"] as? Bool == true, PlanMode.task(text) == nil {
+            } else if object["stream"] as? Bool == true, planTask == nil {
                 if let names = routeCandidate(text, chat: chat) {
                     gate = routeAlongside(text, names: names, chat: chat, broker: broker, temporary: temporary)
                 }
@@ -789,9 +819,9 @@ public final class ClientServer {
                 return
             }
         }
-        let ownText = PlanMode.task(text) ?? settingGoal?.condition ?? ClientServer.commandPayload(text) ?? text
+        let ownText = planTask ?? settingGoal?.condition ?? ClientServer.commandPayload(text) ?? text
         var planning = object["plan"] as? Bool == true
-        if let task = PlanMode.task(text) {
+        if let task = planTask {
             planning = true
             text = task
         }
@@ -811,15 +841,15 @@ public final class ClientServer {
                 return
             }
             lane = hooks.lane(text, agent)
-            text = agent.prompt(text)
-            agentChat = agent.chatKey
+            text = agent.prompt(text, chat: chat)
+            agentChat = agent.session(in: chat)
             goalAgent = agent.id
             agents?.noteConversation(chat, for: agent.id)
         }
         if let settingGoal, let goals, !temporary {
             let goal = goals.set(chat: chat, key: agentChat ?? chat, agent: goalAgent, condition: settingGoal.condition, turns: settingGoal.turns, seconds: settingGoal.seconds)
             goals.userMessage(chat: chat, text: settingGoal.condition)
-            text = ChatGoals.directive(goal) + goalContext
+            text = ChatGoals.directive(goal) + settingGoal.context
         } else if !temporary, goals?.goal(chat: chat) != nil {
             goals?.userMessage(chat: chat, text: text)
         }
@@ -1120,7 +1150,6 @@ public final class ClientServer {
     static let inboxIntegrations: Set<String> = ["gmail", "slack", "discord", "x", "mastodon", "bluesky", "reddit", "github", "linear", "mac-apps"]
 
     func telegramCall(chat: String, broker: ActionBroker, quiet: Bool = false) -> TelegramFastPath.Call {
-        let account = Automations.account(chat)
         return { action, params in
             var params = params
             if quiet {
@@ -1129,7 +1158,7 @@ public final class ClientServer {
             guard let data = try? JSONSerialization.data(withJSONObject: params) else {
                 return .failure("parameters must be a json object")
             }
-            return broker.call(action: action, paramsJSON: data, account: account)
+            return broker.call(action: action, paramsJSON: data, account: chat)
         }
     }
 
@@ -1173,6 +1202,17 @@ public final class ClientServer {
             return InjectionGuard.ownWords(typed)
         }
         return [forwarded ? "" : transcript ?? "", own].filter { !$0.isEmpty }.joined(separator: "\n")
+    }
+
+    static func goalOrPlan(_ text: String) -> (goal: GoalCommand?, plan: String?) {
+        let whitespace = CharacterSet.whitespacesAndNewlines
+        guard text.unicodeScalars.first(where: { !whitespace.contains($0) }) == "/" else {
+            return (nil, nil)
+        }
+        if let goal = GoalCommand.parse(text) {
+            return (goal, nil)
+        }
+        return (nil, PlanMode.task(text))
     }
 
     static func commandPayload(_ text: String) -> String? {
@@ -1239,7 +1279,6 @@ public final class ClientServer {
             return false
         }
         let started = Date()
-        let account = Automations.account(chat)
         var headWritten = false
         func head() {
             guard stream, !headWritten else { return }
@@ -1249,12 +1288,7 @@ public final class ClientServer {
                 writer.writeLine(["transcript": transcript])
             }
         }
-        let outcome = TelegramFastPath.run(intent, call: { action, params in
-            guard let data = try? JSONSerialization.data(withJSONObject: params) else {
-                return .failure("parameters must be a json object")
-            }
-            return broker.call(action: action, paramsJSON: data, account: account)
-        }, page: { status in
+        let outcome = TelegramFastPath.run(intent, call: telegramCall(chat: chat, broker: broker, quiet: true), page: { status in
             guard stream else { return }
             head()
             writer.writeLine(["progress": ["type": "status", "kind": "telegram", "text": status]])

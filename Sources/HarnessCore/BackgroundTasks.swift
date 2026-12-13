@@ -67,6 +67,7 @@ public struct BackgroundTask: Equatable, Codable {
     public var relay: String?
     public var source: String?
     public var external: Bool?
+    public var backend: String?
 
     public var isExternal: Bool {
         return external == true
@@ -81,7 +82,11 @@ public struct BackgroundTask: Equatable, Codable {
     }
 
     public var json: [String: Any] {
-        var json: [String: Any] = ["id": id, "title": title, "status": status.rawValue, "started": ISO8601DateFormatter().string(from: startedAt)]
+        json(using: ISO8601DateFormatter())
+    }
+
+    func json(using formatter: ISO8601DateFormatter) -> [String: Any] {
+        var json: [String: Any] = ["id": id, "title": title, "status": status.rawValue, "started": formatter.string(from: startedAt)]
         if let agentName {
             json["agent"] = agentName
         }
@@ -115,58 +120,65 @@ public struct BackgroundTask: Equatable, Codable {
         return json
     }
 
-    static func record(_ step: [String: Any], into entries: inout [Entry], now: Date = Date()) {
+    @discardableResult
+    static func record(_ step: [String: Any], into entries: inout [Entry], now: Date = Date()) -> Bool {
         switch step["type"] as? String {
         case "tool":
             guard let call = step["id"] as? String else {
-                return
+                return false
             }
             let finished = step["status"] as? String == "completed"
             if let index = entries.lastIndex(where: { $0.kind == .tool && $0.call == call }) {
+                var changed = false
                 if finished, entries[index].ended == nil {
                     entries[index].ended = now
+                    changed = true
                 }
                 if let label = step["label"] as? String, !label.isEmpty, entries[index].text.isEmpty {
                     entries[index].text = label
+                    changed = true
                 }
-                return
+                return changed
             }
             entries.append(Entry(kind: .tool, text: step["label"] as? String ?? "", tool: step["tool"] as? String ?? "", call: call, emoji: step["emoji"] as? String, started: now, ended: finished ? now : nil))
         case "tool_io":
             guard let call = step["id"] as? String, let output = step["output"] as? String, let index = entries.lastIndex(where: { $0.kind == .tool && $0.call == call }) else {
-                return
+                return false
             }
             let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
             entries[index].output = trimmed.count > BackgroundTask.maxEntryOutput ? String(trimmed.prefix(BackgroundTask.maxEntryOutput)) + "…" : trimmed
-            return
+            return true
         case "status":
             guard let text = step["text"] as? String, !text.isEmpty, entries.last(where: { $0.kind == .status })?.text != text else {
-                return
+                return false
             }
             entries.append(Entry(kind: .status, text: text, started: now, ended: now))
         default:
-            return
+            return false
         }
         if entries.count > BackgroundTask.maxEntries {
             entries.removeFirst(entries.count - BackgroundTask.maxEntries)
         }
+        return true
     }
 
-    static func record(text chunk: String, into entries: inout [Entry], now: Date = Date()) {
+    @discardableResult
+    static func record(text chunk: String, into entries: inout [Entry], now: Date = Date()) -> Bool {
         guard !chunk.isEmpty else {
-            return
+            return false
         }
         if let last = entries.indices.last, entries[last].kind == .text {
-            if entries[last].text.count < BackgroundTask.maxEntryText {
+            if entries[last].text.utf8.count < BackgroundTask.maxEntryText || entries[last].text.count < BackgroundTask.maxEntryText {
                 entries[last].text += chunk
             }
             entries[last].ended = now
-            return
+            return true
         }
         entries.append(Entry(kind: .text, text: chunk, started: now, ended: now))
         if entries.count > BackgroundTask.maxEntries {
             entries.removeFirst(entries.count - BackgroundTask.maxEntries)
         }
+        return true
     }
 
     static func settle(_ entries: inout [Entry], result: String?, now: Date = Date()) {
@@ -322,6 +334,7 @@ public final class BackgroundTasks {
     private var nextId = 1
     private var delivering = false
     private var interrupted: Set<Int> = []
+    private var currentBackend: String?
     private var wakeDepth: [String: [Int]] = [:]
     private var stoppers: [Int: () -> Void] = [:]
     public var onChange: (() -> Void)?
@@ -337,6 +350,7 @@ public final class BackgroundTasks {
     public var sentFiles: SentFiles?
     var deliveryPause: TimeInterval = 5
     private var saveScheduled = false
+    private var needsSave = true
     private(set) var writes = 0
     var deliveryAnswer: DeliveryAnswer?
 
@@ -349,7 +363,12 @@ public final class BackgroundTasks {
         self.report = report
         self.deliver = deliver
         if let stored = StateFile.load(Stored.self, from: url, journal: journal) {
-            tasks = stored.tasks
+            tasks = stored.tasks.map { saved in
+                var task = saved
+                task.session = saved.session.map { CustomAgent.scopeLegacySession($0, to: saved.chat) }
+                task.agentSession = saved.agentSession.map { CustomAgent.scopeLegacySession($0, to: saved.chat) }
+                return task
+            }
             turnReceipts = stored.turnReceipts ?? []
             outbox = stored.deliveries.filter { !BackgroundTasks.isBlank($0.text) }
             nextId = max(stored.nextId, (tasks.map(\.id).max() ?? 0) + 1)
@@ -449,7 +468,12 @@ public final class BackgroundTasks {
         var stored = Stored(tasks: tasks, outbox: outbox, nextId: nextId)
         stored.turnReceipts = turnReceipts.isEmpty ? nil : turnReceipts
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? JSONEncoder().encode(stored).write(to: url, options: .atomic)
+        do {
+            try JSONEncoder().encode(stored).write(to: url, options: .atomic)
+            needsSave = false
+        } catch {
+            needsSave = true
+        }
     }
 
     public var hasPendingDeliveries: Bool {
@@ -464,6 +488,19 @@ public final class BackgroundTasks {
         return !interrupted.isEmpty
     }
 
+    public var backend: String? {
+        get {
+            condition.lock()
+            defer { condition.unlock() }
+            return currentBackend
+        }
+        set {
+            condition.lock()
+            currentBackend = newValue
+            condition.unlock()
+        }
+    }
+
     public func resumeInterrupted() {
         guard let link = link(), link.isReady else {
             return
@@ -471,8 +508,13 @@ public final class BackgroundTasks {
         condition.lock()
         var resumed: [BackgroundTask] = []
         var gaveUp: [BackgroundTask] = []
+        var elsewhere: Set<Int> = []
         for id in interrupted.sorted() {
             guard let index = tasks.firstIndex(where: { $0.id == id && $0.status == .running }) else {
+                continue
+            }
+            guard tasks[index].backend == currentBackend else {
+                elsewhere.insert(id)
                 continue
             }
             if tasks[index].attempts >= BackgroundTasks.maxAttempts {
@@ -486,7 +528,7 @@ public final class BackgroundTasks {
                 resumed.append(tasks[index])
             }
         }
-        interrupted.removeAll()
+        interrupted = elsewhere
         let shouldSpawn = !outbox.isEmpty && !delivering
         if shouldSpawn {
             delivering = true
@@ -606,7 +648,7 @@ public final class BackgroundTasks {
         if let delegation, parent != nil, delegation.agent.owns(session: session) {
             return .failure(HarnessFailure("\(delegation.agent.name) is the one waiting for this job's result; finish and report instead of handing work back to it"))
         }
-        let chat = deliveryChat(forSession: session)
+        let chat = parent?.chat ?? found.chat ?? deliveryChat(forSession: session)
         guard !EvalChats.contains(chat) || delegation?.agent.isScratch == true else {
             return .failure(HarnessFailure(EvalChats.refusal))
         }
@@ -626,15 +668,16 @@ public final class BackgroundTasks {
             return .failure(HarnessFailure("this chain of delegated jobs is already \(depth) levels deep; finish with what you have instead of delegating again"))
         }
         var task = BackgroundTask(id: nextId, title: title, prompt: prompt, chat: chat, startedAt: Date())
+        task.backend = currentBackend
         task.session = session == chat ? nil : session
         if let delegation {
             task.agent = delegation.agent.id
             task.agentName = delegation.agent.name
-            task.agentSession = delegation.agent.chatKey
+            task.agentSession = delegation.agent.session(in: chat)
             task.lane = delegation.agent.lane?.rawValue
             task.wake = delegation.wake
             task.depth = depth
-            task.briefing = delegation.agent.prompt(prompt, from: delegation.caller)
+            task.briefing = delegation.agent.prompt(prompt, from: delegation.caller, chat: chat)
             task.delegatedBy = delegation.caller
             task.relay = delegation.relay ?? parent?.agentName
         }
@@ -699,6 +742,7 @@ public final class BackgroundTasks {
         let title = String(rawTitle.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
         condition.lock()
         var task = BackgroundTask(id: nextId, title: title, prompt: prompt, chat: chat, startedAt: Date())
+        task.backend = currentBackend
         task.session = session
         task.source = source.isEmpty ? nil : source
         task.external = true
@@ -761,7 +805,7 @@ public final class BackgroundTasks {
 
     public func actionCaller(_ link: AgentLink, tool: String, agents: CustomAgents?) -> ActionCaller {
         let found = caller(link, tool: tool)
-        guard !found.ambiguous else {
+        guard !found.ambiguous, found.chat != nil else {
             return ActionCaller(failure: BackgroundTasks.ambiguousCaller)
         }
         var result = ActionCaller(account: found.chat, hook: BackgroundTasks.capsWrites(attributed: found.session, exact: found.exact, running: runningSessions(link), abandoned: abandonedSessions()))
@@ -859,6 +903,15 @@ public final class BackgroundTasks {
         return tasks.first { BackgroundTasks.runKey($0) == key }?.callerSession ?? key
     }
 
+    public func delegatedByAutomaticRun(runKey key: String) -> Bool {
+        guard BackgroundTasks.isRunKey(key) else {
+            return false
+        }
+        condition.lock()
+        defer { condition.unlock() }
+        return tasks.first { BackgroundTasks.runKey($0) == key }?.delegatedBy?.contains(TaskToolHandler.automaticRun) == true
+    }
+
     public func delegatedAgent(runKey key: String) -> Int? {
         condition.lock()
         defer { condition.unlock() }
@@ -866,6 +919,11 @@ public final class BackgroundTasks {
     }
 
     public func deliveryChat(forSession key: String) -> String {
+        if BackgroundTasks.isRunKey(key) {
+            condition.lock()
+            defer { condition.unlock() }
+            return tasks.first { BackgroundTasks.runKey($0) == key }?.chat ?? key
+        }
         return conversation?(key) ?? key
     }
 
@@ -879,7 +937,7 @@ public final class BackgroundTasks {
         return tasks.first(where: { $0.id == id })
     }
 
-    private func transcribe(_ id: Int, save: Bool = false, _ update: (inout [BackgroundTask.Entry]) -> Void) {
+    private func transcribe(_ id: Int, save: Bool = false, _ update: (inout [BackgroundTask.Entry]) -> Bool) {
         condition.lock()
         defer { condition.unlock() }
         guard let index = tasks.firstIndex(where: { $0.id == id }), tasks[index].status == .running else {
@@ -887,9 +945,12 @@ public final class BackgroundTasks {
         }
         if tasks[index].transcript == nil {
             tasks[index].transcript = []
+            needsSave = true
         }
-        update(&tasks[index].transcript!)
-        if save {
+        if update(&tasks[index].transcript!) {
+            needsSave = true
+        }
+        if save && needsSave {
             scheduleSaveLocked()
         }
     }
@@ -1298,7 +1359,7 @@ public final class BackgroundTasks {
         }
         let bound = exchange.agent.conversation.flatMap { BackgroundTasks.isDeliverable($0) ? $0 : nil }
         let account = exchange.callerChat.map(Automations.account).flatMap { BackgroundTasks.isDeliverable($0) ? $0 : nil }
-        guard let chat = bound ?? account else {
+        guard let chat = bound.flatMap({ account == nil || Automations.account($0) == account ? $0 : nil }) ?? account else {
             return
         }
         func clipped(_ text: String) -> String {

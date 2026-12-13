@@ -9,7 +9,30 @@ final class UploadTests: XCTestCase {
         XCTAssertEqual(upload.name, "report.pdf")
         XCTAssertTrue(upload.id.hasPrefix("up_"))
         XCTAssertEqual(store.upload(id: upload.id, now: start)?.data, Data([1, 2, 3]))
+        XCTAssertNotNil(store.upload(id: upload.id, now: start.addingTimeInterval(60)))
         XCTAssertNil(store.upload(id: upload.id, now: start.addingTimeInterval(61)))
+    }
+
+    func testIdleStoreDropsExpiredUploadsWithoutANewAdd() {
+        let store = UploadStore(lifetime: 0.5)
+        let start = Date()
+        let later = store.add(name: "later", mimeType: "", data: Data([1]), now: start.addingTimeInterval(60)).id
+        let first = store.add(name: "first", mimeType: "", data: Data([2]), now: start).id
+
+        let removed = NSPredicate { _, _ in store.upload(id: first, now: start) == nil }
+        expectation(for: removed, evaluatedWith: store)
+        waitForExpectations(timeout: 3)
+        XCTAssertNotNil(store.upload(id: later, now: start.addingTimeInterval(60)))
+    }
+
+    func testPendingExpiryDoesNotKeepTheStoreAlive() {
+        weak var owner: UploadStore?
+        autoreleasepool {
+            let store = UploadStore()
+            owner = store
+            store.add(name: "sample", mimeType: "", data: Data([1]))
+        }
+        XCTAssertNil(owner)
     }
 
     func testStoreDropsOldestOverCapacity() {
@@ -48,6 +71,20 @@ final class UploadTests: XCTestCase {
         XCTAssertEqual(files?.first?.data, Data("hi".utf8))
         XCTAssertNotNil(UploadStore.parse([["name": "a", "data": "%%%"]]).failureMessage)
         XCTAssertNotNil(UploadStore.parse("nope").failureMessage)
+    }
+
+    func testErrorsIdentifyTheFileAndReasonInTheClientLanguage() throws {
+        let first = ["name": "small.png", "data": "AA=="]
+        let invalid = ["name": "/tmp/снимок.jpg", "data": "%%%"]
+        let result = UploadStore.parse([first, invalid], language: "ru")
+        guard case let .failure(error) = result else { return XCTFail("Expected invalid base64") }
+        XCTAssertEqual(error.localizedMessage, "«снимок.jpg» — " + CoreL10n.string("diagnostic.fileTransfer.expected.base64", language: "ru"))
+        XCTAssertFalse(error.retryable)
+
+        let missing = UploadStore.parse([first, [:]], language: "es")
+        guard case let .failure(error) = missing else { return XCTFail("Expected missing data") }
+        XCTAssertEqual(error.localizedMessage, "«#2» — el adjunto no contiene datos")
+        XCTAssertFalse(error.retryable)
     }
 
     func testNoteListsIdsAndTool() {

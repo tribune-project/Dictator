@@ -146,7 +146,7 @@ public struct ChatGoal: Codable, Equatable {
 
     public let id: String
     public let chat: String
-    public let key: String
+    public var key: String
     public let agent: Int?
     public let condition: String
     public let maxTurns: Int
@@ -163,6 +163,7 @@ public struct ChatGoal: Codable, Equatable {
     public var waitingSince: Date?
     public var log: [Turn] = []
     public var resumedPast: String?
+    public var backend: String?
 
     public static let logLimit = 24
     public static let turnTextLimit = 3000
@@ -310,6 +311,7 @@ public final class ChatGoals {
     private var finished: [String: ChatGoal] = [:]
     private var working: Set<String> = []
     private var again: Set<String> = []
+    private var currentBackend: String?
     private let queue = DispatchQueue(label: "agent-harness.goals", qos: .utility, attributes: .concurrent)
 
     private struct Stored: Codable {
@@ -321,12 +323,26 @@ public final class ChatGoals {
         self.url = url
         self.journal = journal
         if let stored = StateFile.load(Stored.self, from: url, dates: true, journal: journal) {
-            for goal in stored.goals where goal.status.isOpen {
+            for var goal in stored.goals where goal.status.isOpen {
+                goal.key = CustomAgent.scopeLegacySession(goal.key, to: goal.chat)
                 goals[goal.chat] = goal
             }
             for goal in stored.finished ?? [] {
                 finished[goal.chat] = goal
             }
+        }
+    }
+
+    public var backend: String? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return currentBackend
+        }
+        set {
+            lock.lock()
+            currentBackend = newValue
+            lock.unlock()
         }
     }
 
@@ -350,8 +366,10 @@ public final class ChatGoals {
 
     @discardableResult
     public func set(chat: String, key: String, agent: Int?, condition: String, turns: Int, seconds: Int) -> ChatGoal {
-        let goal = ChatGoal(id: UUID().uuidString, chat: chat, key: key, agent: agent, condition: condition, maxTurns: turns, maxSeconds: seconds, startedAt: now())
+        let key = CustomAgent.scopeLegacySession(key, to: chat)
+        var goal = ChatGoal(id: UUID().uuidString, chat: chat, key: key, agent: agent, condition: condition, maxTurns: turns, maxSeconds: seconds, startedAt: now())
         lock.lock()
+        goal.backend = currentBackend
         let replaced = goals[chat]
         goals[chat] = goal
         saveLocked()
@@ -404,6 +422,7 @@ public final class ChatGoals {
         goal.quietTurns = 0
         goal.retries = 0
         goal.resumedPast = goal.log.last(where: { $0.role == "agent" })?.text
+        goal.backend = currentBackend
         goals[chat] = goal
         saveLocked()
         lock.unlock()
@@ -441,6 +460,7 @@ public final class ChatGoals {
             return
         }
         ChatGoals.append(&goal, ChatGoal.Turn(role: "user", text: text, tools: []))
+        goal.backend = currentBackend
         if goal.status == .paused {
             goal.status = .active
             goal.pausedReason = nil
@@ -527,7 +547,13 @@ public final class ChatGoals {
     }
 
     static func append(_ goal: inout ChatGoal, _ turn: ChatGoal.Turn) {
-        let text = turn.text.count > ChatGoal.turnTextLimit ? String(turn.text.prefix(ChatGoal.turnTextLimit / 2)) + "\n…\n" + String(turn.text.suffix(ChatGoal.turnTextLimit / 2)) : turn.text
+        let text: String
+        if turn.text.utf8.count > ChatGoal.turnTextLimit && !turn.text.dropFirst(ChatGoal.turnTextLimit).isEmpty {
+            let half = ChatGoal.turnTextLimit / 2
+            text = String(turn.text.prefix(half)) + "\n…\n" + String(turn.text.suffix(half))
+        } else {
+            text = turn.text
+        }
         goal.log.append(ChatGoal.Turn(role: turn.role, text: text, tools: Array(turn.tools.prefix(30))))
         if goal.log.count > ChatGoal.logLimit {
             goal.log.removeFirst(goal.log.count - ChatGoal.logLimit)
@@ -536,6 +562,10 @@ public final class ChatGoals {
 
     private func step(_ chat: String) {
         guard let goal = goal(chat: chat), goal.status == .active else {
+            return
+        }
+        if goal.backend != backend {
+            pause(chat, CoreL10n.tr("chatGoals.started.on.another.agent.backend"), goal: goal.id)
             return
         }
         if let last = goal.log.last, last.role == "agent", last.text != goal.resumedPast, let reason = GoalFailure.replyPauseReason(last.text) {
@@ -769,11 +799,15 @@ public final class ChatGoals {
             let who = turn.role == "user" ? "User" : "Agent"
             let tools = turn.tools.isEmpty ? "" : "\n(\(who == "Agent" ? "tools used" : "attached"): \(turn.tools.joined(separator: ", ")))"
             let line = "\(who): \(turn.text)\(tools)"
-            guard total + line.count <= evaluatorLimit || lines.isEmpty else {
+            let length = line.count
+            if total + length > evaluatorLimit {
+                if lines.isEmpty {
+                    lines.append(String(line.prefix(evaluatorLimit)))
+                }
                 break
             }
-            total += line.count
-            lines.append(String(line.prefix(evaluatorLimit)))
+            total += length
+            lines.append(line)
         }
         return """
         Goal: \(goal.condition)

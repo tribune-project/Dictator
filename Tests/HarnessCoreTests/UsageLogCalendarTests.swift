@@ -36,6 +36,73 @@ final class UsageLogCalendarTests: XCTestCase {
         XCTAssertEqual(log.digests(after: "2025-03-09").map(\.day), ["2025-03-10"])
     }
 
+    func testRecentSummaryUsesOnlyTheRequestedCompletedDaysWithEvents() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "UTC"))
+        let now = try XCTUnwrap(ISO8601DateFormatter().date(from: "2025-04-20T12:00:00Z"))
+        let log = UsageLog(url: nil, journal: Journal(url: nil), calendar: calendar, now: { now })
+        log.setEnabled(true)
+        let events = (0 ... 18).filter { $0 != 2 }.map { offset in
+            UsageEvent(kind: .feature, name: "Sample \(offset)", date: now.addingTimeInterval(-Double(offset) * 86400))
+        }
+        XCTAssertEqual(log.record(events), events.count)
+
+        let all = log.digests(after: nil)
+        XCTAssertEqual(all.count, UsageLog.digestDays)
+        XCTAssertEqual(all.suffix(2).map(\.day), ["2025-04-17", "2025-04-19"])
+        XCTAssertEqual(log.recentSummary(days: 2), all.suffix(2).map(\.digest).joined(separator: "\n\n"))
+        XCTAssertEqual(log.recentSummary(days: 30), all.map(\.digest).joined(separator: "\n\n"))
+        XCTAssertNil(log.recentSummary(days: 0))
+        XCTAssertTrue(log.digests(after: "2025-04-19").isEmpty)
+    }
+
+    func testDaysAreGregorianWhateverCalendarTheMacUses() throws {
+        let formatter = ISO8601DateFormatter()
+        let opened = try XCTUnwrap(formatter.date(from: "2026-10-28T18:30:00Z"))
+        let now = try XCTUnwrap(formatter.date(from: "2026-10-30T12:00:00Z"))
+        for identifier in [Calendar.Identifier.buddhist, .persian, .japanese, .republicOfChina, .islamicUmmAlQura, .hebrew] {
+            var calendar = Calendar(identifier: identifier)
+            calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "Asia/Bangkok"))
+            let log = UsageLog(url: nil, journal: Journal(url: nil), calendar: calendar, now: { now })
+            log.setEnabled(true)
+            XCTAssertEqual(log.record([UsageEvent(kind: .chat, name: "Work", date: opened)]), 1)
+            let digests = log.digests(after: nil)
+            XCTAssertEqual(digests.map(\.day), ["2026-10-29"], "\(identifier): Deep Memory reads the day as a Gregorian date")
+            XCTAssertEqual(digests.first?.digest.hasPrefix("On Thursday 2026-10-29 the user used Telegram between 01:30 and 01:30."), true, "\(identifier): the calendar's time zone still sets the day and the time")
+            XCTAssertEqual(log.digests(after: "2026-10-28").map(\.day), ["2026-10-29"])
+            XCTAssertEqual(log.digests(after: "2026-10-29").map(\.day), [])
+            XCTAssertEqual(log.digests(after: "2569-10-28").map(\.day), ["2026-10-29"], "\(identifier): a day an earlier version wrote in the Buddhist calendar doesn't hold back every later day")
+        }
+    }
+
+    func testUnsortedLogExpiresEntriesOnOpenAndWhileIdle() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("usage.json")
+        try Data("""
+        {"enabled":true,"events":[
+          {"kind":"chat","name":"Recent","date":"2025-04-03T08:00:00Z"},
+          {"kind":"feature","name":"Expired","date":"2025-03-04T08:00:00Z"},
+          {"kind":"chat","name":"Boundary","date":"2025-03-05T00:00:00Z"}
+        ]}
+        """.utf8).write(to: url)
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "UTC"))
+        var now = try XCTUnwrap(ISO8601DateFormatter().date(from: "2025-04-04T00:00:00Z"))
+        let log = UsageLog(url: url, journal: Journal(url: nil), calendar: calendar, now: { now })
+        func savedNames() throws -> [String] {
+            let file = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+            let events = try XCTUnwrap(file["events"] as? [[String: Any]])
+            return events.compactMap { $0["name"] as? String }.sorted()
+        }
+        XCTAssertEqual(try savedNames(), ["Boundary", "Recent"])
+        XCTAssertEqual(log.digests(after: nil).map(\.day), ["2025-03-05", "2025-04-03"])
+        now.addTimeInterval(1)
+        XCTAssertEqual(log.count, 1)
+        XCTAssertEqual(try savedNames(), ["Recent"])
+    }
+
     func testDigestsGroupPreviouslyStoredEventsInUnsortedDayOrder() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

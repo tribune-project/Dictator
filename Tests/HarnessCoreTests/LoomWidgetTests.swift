@@ -89,6 +89,30 @@ final class LoomWidgetTests: WidgetCompilerTestCase {
         XCTAssertNotNil(LoomWidget.stateProblem(["a": String(repeating: "x", count: LoomWidget.maxStateBytes)]))
     }
 
+    func testVerificationChecksStateFirstWhilePreviewReportsSourceErrorsFirst() throws {
+        let source = "VStack {"
+        let state = ["invalid": Date(timeIntervalSince1970: 0)]
+        let stateError = try XCTUnwrap(LoomWidget.stateProblem(state))
+        XCTAssertEqual(LoomWidget.verify(source, state: state, width: 0, height: 0), stateError)
+        let sourceError = try XCTUnwrap(LoomWidget.check(source))
+        XCTAssertThrowsError(try LoomWidget.render(source, state: state).get()) { error in
+            XCTAssertEqual(error as? LoomWidget.Diagnostic, sourceError)
+        }
+        XCTAssertThrowsError(try LoomWidget.render("Text(\"Ready\")", state: state).get()) { error in
+            XCTAssertEqual(error as? LoomWidget.Diagnostic, stateError)
+        }
+    }
+
+    func testVerificationPreservesTheLocationOfACompilerWarning() throws {
+        let source = "state rows = []\nVStack { for row in rows key row { Text(row) } }"
+        let warning = try XCTUnwrap(LoomWidget.compileWithWarnings(source).get().warnings.first)
+        XCTAssertGreaterThan(warning.line, 0)
+        let issue = try XCTUnwrap(LoomWidget.verify(source, state: nil, width: 0, height: 80))
+        XCTAssertEqual(issue.message, "fix this warning first: " + warning.message)
+        XCTAssertEqual(issue.line, warning.line)
+        XCTAssertEqual(issue.column, warning.column)
+    }
+
     func testPreviewTapsAndReportsEvents() throws {
         let preview = try LoomWidget.render(LoomWidget.example("counter") ?? "", actions: [["tap": "plus"], ["tap": "plus"]]).get()
         XCTAssertEqual(preview.state["count"] as? Int, 2)
@@ -255,6 +279,24 @@ final class LoomWidgetTests: WidgetCompilerTestCase {
         XCTAssertNotNil(LoomWidget.verify("VStack {", state: nil, width: 0, height: 0))
         XCTAssertNotNil(LoomWidget.verify("Text(\"x\")", state: ["a": String(repeating: "x", count: LoomWidget.maxStateBytes)], width: 0, height: 0))
         XCTAssertNotNil(LoomWidget.verify("import store\nstate c = 0 from store.watch(\"c\", 0)\nText(\"\\(c)\")", state: nil, width: 0, height: 0))
+    }
+
+    func testReviewActionDescribesTheWidgetByteLimit() throws {
+        let review = try XCTUnwrap(ToolCatalog.widgets.tools.first { $0["name"] as? String == "show_review" })
+        let schema = try XCTUnwrap(review["inputSchema"] as? [String: Any])
+        let text = String(decoding: try JSONSerialization.data(withJSONObject: schema), as: UTF8.self)
+        XCTAssertTrue(text.contains("\(LoomWidget.maxAskBytes) UTF-8 bytes"))
+    }
+
+    func testReviewButtonsKeepWholeCharactersWithinTheByteLimit() {
+        for character in ["é", "e\u{301}", "👩\u{200D}🔬", "🇳🇿"] {
+            let prefix = String(repeating: "a", count: LoomWidget.maxAskBytes - character.utf8.count)
+            let exact = prefix + character
+            XCTAssertTrue(ReviewCard.ask(" //" + exact + "! ").utf8.elementsEqual(exact.utf8))
+            XCTAssertEqual(ReviewCard.ask(prefix + "b" + character + "!"), prefix + "b")
+        }
+        XCTAssertEqual(ReviewCard.ask("e" + String(repeating: "\u{301}", count: 40)), "Send it")
+        XCTAssertEqual(ReviewCard.ask(" /// "), "Send it")
     }
 
     func testBigTablesFitTheStateLimit() throws {

@@ -83,6 +83,22 @@ final class PendingRequestsTests: XCTestCase {
         XCTAssertNil(pending.all.first { $0.id == plain }?.memoryText, "nothing extra is stored when it's the same text")
     }
 
+    func testAMessageCutOffOnOneBackendIsNeverReplayedOnAnother() {
+        let url = temporaryFile()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let pending = PendingRequests(url: url, journal: Journal(url: nil))
+        pending.backend = "me@host-a:22 8643"
+        _ = pending.add(chat: "42", key: "42", text: "deploy the site", remember: true)
+        let reloaded = PendingRequests(url: url, journal: Journal(url: nil))
+        reloaded.backend = "me@host-b:22 8643"
+        XCTAssertNil(reloaded.claim(), "host B never gets host A's message")
+        XCTAssertFalse(reloaded.hasWaiting)
+        reloaded.backend = nil
+        XCTAssertNil(reloaded.claim(), "the VM never gets it either")
+        reloaded.backend = "me@host-a:22 8643"
+        XCTAssertEqual(reloaded.claim()?.text, "deploy the site", "it waits for the host it started on")
+    }
+
     func testAPendingMessageKeepsOnlyTheRecentChat() {
         let long = String(repeating: "a", count: AgentLink.historyLimit / 2 + 1)
         let history = [ChatTurn(role: "summary", text: "earlier"), ChatTurn(role: "user", text: "first " + long), ChatTurn(role: "assistant", text: long), ChatTurn(role: "user", text: "last")]
@@ -652,6 +668,26 @@ final class StateFileTests: XCTestCase {
         _ = MacMCPServers(url: directory.appendingPathComponent("mcp.json"), journal: Journal(url: nil))
         let kept = try FileManager.default.contentsOfDirectory(atPath: directory.path).filter { $0.contains(".unreadable-") }
         XCTAssertEqual(kept.count, 3, "each unreadable file is kept aside instead of being overwritten by the next save: \(kept)")
+    }
+
+    func testTwoUnreadableVersionsInTheSameSecondAreBothKept() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("state-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("pending-requests.json")
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let versions = [Data("[first interrupted write".utf8), Data("[second interrupted write".utf8)]
+
+        for data in versions {
+            try data.write(to: url, options: .atomic)
+            XCTAssertNil(StateFile.load([String].self, from: url, now: now))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        }
+
+        let backups = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix("pending-requests.unreadable-") }
+        XCTAssertEqual(backups.count, versions.count)
+        XCTAssertEqual(Set(try backups.map { try Data(contentsOf: $0) }), Set(versions))
     }
 
     func testAMissingStateFileJustStartsEmpty() {

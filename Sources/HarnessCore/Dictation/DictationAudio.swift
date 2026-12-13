@@ -10,6 +10,10 @@ public enum DictationLevels {
     public static let blockSamples = 160
 
     public static func loudestWindowDBFS(_ samples: ArraySlice<Float>) -> Float {
+        loudestWindowDBFS(samples, onFullWindow: { _ in })
+    }
+
+    private static func loudestWindowDBFS(_ samples: ArraySlice<Float>, onFullWindow: (Double) -> Void) -> Float {
         var loudest: Double = 0
         var start = samples.startIndex
         while start < samples.endIndex {
@@ -18,7 +22,11 @@ public enum DictationLevels {
             let count = Double(window.count)
             let mean = window.reduce(0) { $0 + Double($1) } / count
             let variance = window.reduce(0) { $0 + (Double($1) - mean) * (Double($1) - mean) } / count
-            loudest = max(loudest, variance.squareRoot())
+            let rms = variance.squareRoot()
+            loudest = max(loudest, rms)
+            if window.count == windowSamples {
+                onFullWindow(rms)
+            }
             start = end
         }
         return Float(20 * log10(max(loudest, 1e-6)))
@@ -32,22 +40,22 @@ public enum DictationLevels {
     public static let voicedMinimumDBFS: Float = -60
 
     public static func voicedSeconds(_ samples: ArraySlice<Float>) -> Double {
+        clipLevels(samples).voiced
+    }
+
+    fileprivate static func clipLevels(_ samples: ArraySlice<Float>) -> (loudest: Float, voiced: Double) {
         var levels: [Float] = []
-        var start = samples.startIndex
-        while start + windowSamples <= samples.endIndex {
-            let window = samples[start..<(start + windowSamples)]
-            let mean = window.reduce(0) { $0 + Double($1) } / Double(windowSamples)
-            let variance = window.reduce(0) { $0 + (Double($1) - mean) * (Double($1) - mean) } / Double(windowSamples)
-            levels.append(Float(20 * log10(max(variance.squareRoot(), 1e-6))))
-            start += windowSamples
+        levels.reserveCapacity(samples.count / windowSamples)
+        let loudest = loudestWindowDBFS(samples) { rms in
+            levels.append(Float(20 * log10(max(rms, 1e-6))))
         }
         guard !levels.isEmpty else {
-            return 0
+            return (loudest, 0)
         }
         let floor = levels.sorted()[levels.count / 5]
         let threshold = max(floor + voicedAboveFloor, voicedMinimumDBFS)
         let voiced = levels.filter { $0 >= threshold }.count
-        return Double(voiced * windowSamples) / DictationAudioFormat.sampleRate
+        return (loudest, Double(voiced * windowSamples) / DictationAudioFormat.sampleRate)
     }
 
     public static func dbfs(_ value: Float) -> Float {
@@ -157,8 +165,7 @@ public struct DictationAudioRing {
                     write([Float](repeating: 0, count: DictationAudioFormat.samples(nanoseconds: gap)))
                 }
             } else {
-                let overlap = min(DictationAudioFormat.samples(nanoseconds: end - start), samples.count)
-                write(Array(samples[overlap...]))
+                write(samples, skipping: DictationAudioFormat.samples(nanoseconds: end - start))
                 endTime = max(end, start + DictationAudioFormat.nanoseconds(samples: samples.count))
                 return true
             }
@@ -168,18 +175,21 @@ public struct DictationAudioRing {
         return gapless
     }
 
-    private mutating func write(_ samples: [Float]) {
-        guard !samples.isEmpty else {
+    private mutating func write(_ samples: [Float], skipping overlap: Int = 0) {
+        let block = samples.dropFirst(overlap).suffix(capacity)
+        guard !block.isEmpty else {
             return
         }
-        let slice = samples.count > capacity ? Array(samples.suffix(capacity)) : samples
-        for sample in slice {
-            storage[(head + count) % capacity] = sample
-            if count == capacity {
-                head = (head + 1) % capacity
-            } else {
-                count += 1
-            }
+        let start = (head + count) % capacity
+        let first = min(block.count, capacity - start)
+        storage.replaceSubrange(start ..< start + first, with: block.prefix(first))
+        if first < block.count {
+            storage.replaceSubrange(0 ..< block.count - first, with: block.dropFirst(first))
+        }
+        count += block.count
+        if count > capacity {
+            head = (head + count - capacity) % capacity
+            count = capacity
         }
     }
 
@@ -208,11 +218,16 @@ public struct DictationClip: Equatable, Sendable {
     }
 
     public var stats: DictationClipStats {
-        DictationClipStats(samples: samples.count, loudestDBFS: released.isEmpty ? -120 : DictationLevels.loudestWindowDBFS(released), voicedSeconds: DictationLevels.voicedSeconds(released))
+        let levels = DictationLevels.clipLevels(released)
+        return DictationClipStats(samples: samples.count, loudestDBFS: levels.loudest, voicedSeconds: levels.voiced)
+    }
+
+    static func wavByteCount(samples: Int) -> Int {
+        44 + samples * 2
     }
 
     public static func wav(_ samples: [Float], sampleRate: Int = Int(DictationAudioFormat.sampleRate)) -> Data {
-        var data = Data(capacity: 44 + samples.count * 2)
+        var data = Data(capacity: wavByteCount(samples: samples.count))
         func put<T: FixedWidthInteger>(_ value: T) {
             withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) }
         }
@@ -230,8 +245,16 @@ public struct DictationClip: Equatable, Sendable {
         put(UInt16(16))
         data.append(contentsOf: Array("data".utf8))
         put(bytes)
-        for sample in samples {
-            put(Int16((max(-1, min(1, sample)) * 32767).rounded()))
+        let blockSize = 32_768
+        var pcm = [UInt8](repeating: 0, count: min(blockSize, samples.count) * 2)
+        for start in stride(from: 0, to: samples.count, by: blockSize) {
+            let count = min(blockSize, samples.count - start)
+            for index in 0..<count {
+                let value = Int16((max(-1, min(1, samples[start + index])) * 32767).rounded())
+                pcm[2 * index] = UInt8(truncatingIfNeeded: value)
+                pcm[2 * index + 1] = UInt8(truncatingIfNeeded: value >> 8)
+            }
+            data.append(contentsOf: pcm.prefix(count * 2))
         }
         return data
     }
@@ -338,7 +361,7 @@ public struct DictationClipRecorder {
     }
 
     private mutating func complete(_ id: UInt64, now: UInt64, expired: Bool = false, force: Bool = false) -> DictationClipEvent? {
-        guard let clip = active[id], let through = clip.through, let deadline = clip.deadline else {
+        guard var clip = active[id], let through = clip.through, let deadline = clip.deadline else {
             return nil
         }
         let recordedThrough = clip.start + DictationAudioFormat.nanoseconds(samples: clip.samples.count)
@@ -347,10 +370,11 @@ public struct DictationClipRecorder {
         }
         active[id] = nil
         let keep = min(DictationAudioFormat.samples(nanoseconds: DictationClock.saturating(through, since: clip.start)), clip.samples.count)
-        let samples = Array(clip.samples.prefix(keep))
-        let released = min(DictationAudioFormat.samples(nanoseconds: DictationClock.saturating(clip.releasedAt ?? through, since: clip.start)), samples.count)
-        let tail = samples.count - released
-        return .finished(DictationClip(id: id, start: clip.start, samples: samples, tailSamples: tail))
+        if keep < clip.samples.count {
+            clip.samples.removeLast(clip.samples.count - keep)
+        }
+        let released = min(DictationAudioFormat.samples(nanoseconds: DictationClock.saturating(clip.releasedAt ?? through, since: clip.start)), keep)
+        return .finished(DictationClip(id: id, start: clip.start, samples: clip.samples, tailSamples: keep - released))
     }
 }
 

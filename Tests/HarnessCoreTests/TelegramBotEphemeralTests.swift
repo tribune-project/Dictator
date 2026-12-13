@@ -115,6 +115,40 @@ final class TelegramBotEphemeralRulesTests: XCTestCase {
         XCTAssertFalse(command.prompt.contains("Team"))
     }
 
+    func testGroupCommandsKeepAHistoryPerGroupAndTopicApartFromTheDirectChat() {
+        let team = TelegramBotGroupCommand(kind: .ask, argument: "hi", chat: -1_001_234_567_890, title: "Team", ephemeral: 1, user: 42)
+        var topic = team
+        topic.thread = 12
+        var other = team
+        other.chat = -4567
+        let request = TelegramBotRunner.groupRequest(team)
+        let key = request.chat ?? ""
+        XCTAssertEqual(request.text, team.prompt)
+        XCTAssertFalse(request.temporary || request.fresh, "the group's history persists between commands")
+        XCTAssertEqual(TelegramBotRunner.groupRequest(team).chat, key, "the same group keeps one history")
+        XCTAssertNotEqual(key, TelegramBotRunner.chat, "group commands no longer share the direct chat's history")
+        XCTAssertNotEqual(TelegramBotRunner.groupRequest(topic).chat, key, "a forum topic has its own history")
+        XCTAssertNotEqual(TelegramBotRunner.groupRequest(other).chat, key)
+        for chat in [key, TelegramBotRunner.groupRequest(topic).chat ?? "", TelegramBotRunner.groupRequest(other).chat ?? ""] {
+            XCTAssertEqual(ClientServer.chatId(chat), chat, "the key is a chat id the client server takes")
+            XCTAssertEqual(chat.count, TelegramBotRunner.singleUseLength)
+            XCTAssertTrue(TelegramBotRunner.isGroupChat(chat))
+            XCTAssertTrue(TelegramBotRunner.isBotChat(chat), "deliveries from it go to the paired bot")
+            XCTAssertTrue(TelegramBotRunner.isOwnerSession(chat), "its approvals are asked in the paired bot like the direct chat's")
+            XCTAssertFalse(TelegramBotRunner.isSingleUse(chat), "it is never swept as a single-use session")
+            XCTAssertEqual(Automations.account(chat), TelegramBotRunner.chat, "lookups use the bot account")
+            XCTAssertTrue(ActiveCaller(session: chat, chat: chat, exact: true).ownsBotRequest(running: [chat, "1-2"]))
+            XCTAssertTrue(ActiveCaller(session: chat, chat: chat).ownsBotRequest(running: [chat]))
+            XCTAssertFalse(ActiveCaller(session: chat, chat: chat).ownsBotRequest(running: [chat, "1-2"]), "another running chat makes the caller unclear")
+        }
+        let single = TelegramBotRunner.singleUseChat()
+        XCTAssertFalse(TelegramBotRunner.isGroupChat(single))
+        XCTAssertFalse(TelegramBotRunner.isOwnerSession(single))
+        XCTAssertFalse(TelegramBotRunner.isOwnerSession(TelegramBotRunner.inlineChat))
+        XCTAssertTrue(TelegramBotRunner.isOwnerSession(TelegramBotRunner.chat))
+        XCTAssertFalse(TelegramBotRunner.isGroupChat("1-26828"))
+    }
+
     func testGroupCommandsAreEphemeralAndLocalizedInEveryLanguage() {
         let registrations = TelegramBotCommands.registrations
         XCTAssertEqual(registrations.map(\.language), [nil, "ru", "uk", "es", "it", "fa"])
@@ -164,6 +198,20 @@ final class TelegramBotEphemeralRulesTests: XCTestCase {
         XCTAssertEqual(json["chat"] as? String, TelegramBotRunner.inlineChat)
         XCTAssertEqual(json["temporary"] as? Bool, true)
         XCTAssertNil(TelegramBotTurn.request(TelegramBotRequest(text: "hi"))["temporary"])
+    }
+
+    func testGuestHistoryRemovesLineBreaksBeforeClippingEachMessage() throws {
+        let prefix = String(repeating: "a", count: 999)
+        let data = try JSONSerialization.data(withJSONObject: [
+            "chat": ["id": "sample", "type": "group"],
+            "messages": [
+                ["from": "A\u{200B}B", "text": "first\nsecond\r\nthird\rfourth"],
+                ["from": "C", "text": prefix + "\n\u{200E}e\u{301}X"],
+                ["from": "D", "text": "\n\n"]
+            ]
+        ])
+        let history = try XCTUnwrap(TelegramBotGuestHost.history(data, chat: "sample"))
+        XCTAssertTrue(history.utf8.elementsEqual("AB: firstsecondthirdfourth\nC: \(prefix)e\u{301}\nD: ".utf8))
     }
 
     func testTheReaderReportsToolsSeparatelyFromThinkingSteps() {
@@ -1170,6 +1218,12 @@ print("ok")
             ("telegram", "read_messages", ["chat": chat, "audience": "public", "oldest": true]),
             ("telegram", "read_messages", ["chat": chat, "audience": "public", "date": "2026-01-01"]),
             ("telegram", "read_messages", ["chat": chat, "audience": "public", "after": 1]),
+            ("telegram", "read_messages", ["chat": chat, "audience": "public", "since": "7d"]),
+            ("telegram", "read_messages", ["chat": chat, "audience": "public", "until": "24h"]),
+            ("telegram", "read_messages", ["chat": chat, "audience": "public", "types": ["photo"]]),
+            ("telegram", "read_messages", ["chat": chat, "audience": "public", "from": "@alice"]),
+            ("telegram", "read_messages", ["chat": chat, "audience": "public", "forwarded": "exclude"]),
+            ("telegram", "read_messages", ["chat": chat, "audience": "public", "forwarded_from": "@alice"]),
             ("media", "analyze_image", ["images": ["/home/agent/uploads/guest-abc-1.jpg"]]),
             ("media", "analyze_image", ["image_data": [["data": Data([1, 2, 3]).base64EncodedString(), "name": "guest-abc-1.jpg"]]]),
             ("media", "analyze_image", ["image_data": [["data": image.base64EncodedString()], ["data": Data([9]).base64EncodedString()]]]),

@@ -3,7 +3,7 @@ import Foundation
 extension ToolCatalog {
     static let memoryKind: [String: Any] = ["type": "string", "enum": MemoryItem.Kind.allCases.map(\.rawValue), "description": "profile (who they are), preference, person (someone in their life), project, routine (habits and patterns), fact."]
 
-    public static let memory = ToolService(id: "memory", instructions: "Long-term memory about the user, kept on their Mac and shared by every chat, custom agent, background task and automation. Save small durable details the moment you learn them (names, family and colleagues, preferences, routines, projects, how they like answers) and recall before answering when the past may matter; recall also returns what deep memory learned on its own from conversations and app usage (\"learned\": events with dates, people, routines, patterns). One fact per memory. Never store passwords, codes, keys, card or account numbers.", unavailable: "memory is not available in this mode", timeout: 220, tools: [
+    public static let memory = ToolService(id: "memory", instructions: "Long-term memory about the user, kept on their Mac and shared by the chats and agents of the current Telegram account. Save small durable details the moment you learn them (names, family and colleagues, preferences, routines, projects, how they like answers) and recall before answering when the past may matter; recall also returns what deep memory learned on its own from conversations and app usage (\"learned\": events with dates, people, routines, patterns). One fact per memory. Never store passwords, codes, keys, card or account numbers.", unavailable: "memory is not available in this mode", timeout: 220, tools: [
         tool("remember", "Save one durable detail about the user so every chat and agent knows it from now on. A similar memory is updated instead of duplicated.", ["text": ["type": "string", "description": "One short fact in the third person, e.g. \"Prefers answers in Russian\" or \"Anna is their sister, lives in Berlin\"."], "kind": memoryKind], required: ["text"]),
         tool("recall", "Search the memory for what you know about a person, project or topic, by meaning as well as words, and past conversations with the user in any chat about it (\"what did we decide about the trip?\").", ["query": ["type": "string", "description": "A question or words to look for, in any language; empty returns the most recent memories."], "limit": ["type": "integer", "minimum": 1, "maximum": 50]]),
         tool("update_memory", "Correct a memory that changed.", ["id": ["type": "integer"], "text": ["type": "string"], "kind": memoryKind], required: ["id"]),
@@ -12,6 +12,18 @@ extension ToolCatalog {
         tool("review_memory", "Review recent conversations now and update the memory, instead of waiting for the daily review.", [:]),
         tool("reflect_memory", "Think over everything remembered about the user, including past conversations and their routines in Telegram, to answer a question that needs reasoning across it (\"what do I usually do on Mondays?\", \"how has my plan for the trip changed?\", \"who do I talk to most about work?\"). Slower than recall; use recall for simple lookups.", ["question": ["type": "string"]], required: ["question"])
     ])
+}
+
+final class AccountMemoryTools: ToolHandler {
+    let handler: (String) -> MemoryToolHandler?
+
+    init(handler: @escaping (String) -> MemoryToolHandler?) {
+        self.handler = handler
+    }
+
+    func call(_ tool: String, body: Data) -> ToolReply {
+        return handler(tool)?.call(tool, body: body) ?? .fail("The calling Telegram account could not be identified.")
+    }
 }
 
 final class MemoryToolHandler: ToolHandler {
@@ -44,11 +56,23 @@ final class MemoryToolHandler: ToolHandler {
             let limit = min(max(arguments.int("limit") ?? 10, 1), 50)
             let query = arguments.string("query")
             let scored = memory.searchScored(query, limit: limit)
-            let hits = scored.map(\.item)
             let formatter = ISO8601DateFormatter()
-            let conversations = memory.searchConversations(query, limit: 3).map { ["chat": $0.chat, "date": formatter.string(from: $0.date), "user": String($0.user.prefix(800)), "you": String($0.reply.prefix(800))] }
+            let conversations = memory.searchConversations(query, limit: 3).map { turn -> [String: String] in
+                var found = ["chat": turn.chat, "date": formatter.string(from: turn.date), "user": String(turn.user.prefix(800))]
+                if !turn.isTainted {
+                    found["you"] = String(turn.reply.prefix(800))
+                }
+                return found
+            }
             let meaning = memory.index?.isEnabled == true
-            var result: [String: Any] = ["memories": scored.map { hit in hit.relevance.map { hit.item.json.merging(["relevance": NSDecimalNumber(string: String(format: "%.2f", $0))]) { $1 } } ?? hit.item.json }, "count": hits.count, "conversations": conversations, "search": meaning ? "meaning and words" : "words only"]
+            let memories = scored.map { hit in
+                var entry = hit.item.json(using: formatter)
+                if let relevance = hit.relevance {
+                    entry["relevance"] = NSDecimalNumber(string: String(format: "%.2f", relevance))
+                }
+                return entry
+            }
+            var result: [String: Any] = ["memories": memories, "count": memories.count, "conversations": conversations, "search": meaning ? "meaning and words" : "words only"]
             if !meaning {
                 result["search_note"] = "Saved memories are matched by their words here: meaning search over them needs an embeddings model, which the current model provider doesn't offer. Deep memory (learned) searches by meaning when it answers."
             }
@@ -82,7 +106,7 @@ final class MemoryToolHandler: ToolHandler {
             return memory.forget(id: id) ? synced(.ok(["forgotten": id])) : .fail("no memory #\(id)")
         case "list_memory":
             let items = memory.all.filter { kind == nil || $0.kind == kind }
-            return .ok(["memories": items.map(\.json), "count": items.count])
+            return .ok(["memories": MemoryItem.json(for: items), "count": items.count])
         case "review_memory":
             return .from(review()) { ["changes": $0] }
         case "reflect_memory":

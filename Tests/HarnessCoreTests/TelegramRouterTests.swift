@@ -18,6 +18,14 @@ final class TelegramRouterTests: XCTestCase {
         XCTAssertEqual(TelegramChatNames.mentions(of: ["Müller"], in: "letzte Nachrichten von Müller"), ["Müller"], "accents stay part of a Latin word")
     }
 
+    func testASurnameWrittenInAFullNameDoesNotNameARelative() {
+        let family = ["Jane Smith", "John Smith", "Work"]
+        XCTAssertEqual(TelegramChatNames.mentions(of: family, in: "last messages from Jane Smith"), ["Jane Smith"], "the surname is part of the name written in full, not a mention of the other Smith")
+        XCTAssertEqual(TelegramChatNames.mentions(of: family, in: "what did John Smith send to Work"), ["John Smith", "Work"])
+        XCTAssertEqual(TelegramChatNames.mentions(of: family, in: "what did Smith write"), [], "a surname alone still names nobody when two contacts share it")
+        XCTAssertEqual(TelegramChatNames.mentions(of: family, in: "forward it from Jane Smith to John"), ["Jane Smith", "John Smith"], "a first name outside the full name still counts")
+    }
+
     func testCachedTitleStillHonorsTheKindOfChat() {
         let title = "Fixture Person"
         let prompt = "show messages from Fixture"
@@ -26,6 +34,19 @@ final class TelegramRouterTests: XCTestCase {
         XCTAssertEqual(TelegramChatNames.mentions(of: [group], in: prompt), [])
         XCTAssertEqual(TelegramChatNames.mentions(of: [contact], in: prompt), [title])
         XCTAssertEqual(TelegramChatNames.mentions(of: [group], in: prompt), [])
+    }
+
+    func testPartialNamesUseTheLengthAfterFolding() {
+        let titles = ["Cß Studio", "E'X Group", "ЯК Harbor"]
+        XCTAssertEqual(TelegramChatNames.mentions(of: titles, in: "show css"), ["Cß Studio"])
+        XCTAssertEqual(TelegramChatNames.mentions(of: titles, in: "show ex"), [])
+        XCTAssertEqual(TelegramChatNames.mentions(of: titles, in: "покажи як"), [])
+    }
+
+    func testOnlyWordsWithMultiplePartsExposeApostropheMatches() {
+        let words = TelegramChatNames.tokens("Café ’Team’ Work'ten Work’ten Web''Club")
+        XCTAssertEqual(words.map(\.folded), ["cafe", "team", "workten", "workten", "webclub"])
+        XCTAssertEqual(words.map(\.parts), [[], [], ["work", "ten"], ["work", "ten"], ["web", "club"]])
     }
 
     func testOrdinaryWordsAndSharedFirstNamesDoNotCount() {
@@ -157,6 +178,16 @@ final class TelegramRouterTests: XCTestCase {
         XCTAssertFalse(TelegramRouter.considers("first line\nsecond line"))
         XCTAssertFalse(TelegramRouter.considers(String(repeating: "Work ", count: 50)))
     }
+
+    func testRoutingLimitsCountWholeCharactersAfterTrimming() {
+        let prefix = "search messages for "
+        let query = String(repeating: "e\u{301}", count: TelegramRouter.maximumText - prefix.count - 2)
+        let message = prefix + "\"" + query + "\""
+        XCTAssertTrue(TelegramRouter.considers(" \n" + message + " "))
+        XCTAssertEqual(TelegramFastPath.intent(" \n" + message + " "), .search(query: query, chat: nil))
+        XCTAssertFalse(TelegramRouter.considers(message + "?"))
+        XCTAssertNil(TelegramFastPath.intent(message + "?"))
+    }
 }
 
 final class TelegramVocabularyTests: XCTestCase {
@@ -164,6 +195,16 @@ final class TelegramVocabularyTests: XCTestCase {
 
     func instant(_ text: String) -> TelegramIntent? {
         return TelegramVocabulary.instantUnread(text) ?? phrasebook.intent(text, names: [])?.intent
+    }
+
+    func testShortVocabularyCountsWholeCharactersIncludingPadding() {
+        func padded(_ word: String) -> String {
+            word + String(repeating: "👩\u{200D}🔬", count: TelegramVocabulary.shortCharacters - word.count)
+        }
+        XCTAssertEqual(TelegramVocabulary.instantUnread(padded("unread")), .unread)
+        XCTAssertNil(TelegramVocabulary.instantUnread(padded("unread") + " "))
+        XCTAssertTrue(TelegramVocabulary.mentionsTelegram(padded("chat")))
+        XCTAssertFalse(TelegramVocabulary.mentionsTelegram(padded("chat") + " "))
     }
 
     func testTelegramWordsAreRecognizedInEnglishAndInTheUsersLanguages() {

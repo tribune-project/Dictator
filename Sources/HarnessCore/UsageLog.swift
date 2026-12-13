@@ -42,9 +42,12 @@ public final class UsageLog {
     public init(url: URL?, journal: Journal, calendar: Calendar = .current, now: @escaping () -> Date = Date.init) {
         self.url = url
         self.journal = journal
-        self.calendar = calendar
+        var gregorian = Calendar(identifier: .gregorian)
+        gregorian.timeZone = calendar.timeZone
+        self.calendar = gregorian
         self.now = now
-        if let value = StateFile.load(Stored.self, from: url, dates: true, journal: journal) {
+        if var value = StateFile.load(Stored.self, from: url, dates: true, journal: journal) {
+            value.events.sort { $0.date < $1.date }
             stored = value
             expireEvents(asOf: now())
         }
@@ -150,29 +153,40 @@ public final class UsageLog {
     }
 
     public func digests(after day: String?) -> [(day: String, digest: String)] {
+        digests(after: day, limit: UsageLog.digestDays)
+    }
+
+    private func digests(after day: String?, limit: Int) -> [(day: String, digest: String)] {
         lock.lock()
         let current = now()
         expireEvents(asOf: current)
         let events = stored.events
         lock.unlock()
         let today = dayKey(current)
+        let day = day.flatMap { $0 < today ? $0 : nil }
         var byDay: [String: [UsageEvent]] = [:]
-        var activeDay: DateInterval?
-        var activeKey = ""
-        for event in events {
-            if activeDay.map({ event.date >= $0.start && event.date < $0.end }) != true {
-                activeKey = dayKey(event.date)
-                activeDay = calendar.dateInterval(of: .day, for: event.date)
+        var start = events.startIndex
+        while start < events.endIndex {
+            let date = events[start].date
+            let key = dayKey(date)
+            var end = start + 1
+            if let interval = calendar.dateInterval(of: .day, for: date) {
+                while end < events.endIndex, events[end].date >= interval.start, events[end].date < interval.end {
+                    end += 1
+                }
             }
-            byDay[activeKey, default: []].append(event)
+            if key < today && (day.map { key > $0 } ?? true) {
+                byDay[key, default: []].append(contentsOf: events[start ..< end])
+            }
+            start = end
         }
-        return byDay.keys.sorted().filter { $0 < today && (day == nil || $0 > day!) }.suffix(UsageLog.digestDays).compactMap { key in
+        return byDay.keys.sorted().suffix(limit).compactMap { key in
             digest(byDay[key] ?? [], day: key).map { (key, $0) }
         }
     }
 
     public func recentSummary(days: Int = 7) -> String? {
-        let recent = digests(after: nil).suffix(days)
+        let recent = digests(after: nil, limit: min(days, UsageLog.digestDays))
         return recent.isEmpty ? nil : recent.map(\.digest).joined(separator: "\n\n")
     }
 

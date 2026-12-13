@@ -7,11 +7,17 @@ final class RequestContextTests: XCTestCase {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
-        let plugin = try XCTUnwrap(GuestFiles.file(named: "harness-context/__init__.py", config: .default))
-        try plugin.write(to: root.appendingPathComponent("request_context.py"), atomically: true, encoding: .utf8)
+        for name in ["__init__.py", "history_markers.py", "history-marker.regex"] {
+            let file = try XCTUnwrap(GuestFiles.file(named: "harness-context/" + name, config: .default))
+            try file.write(to: root.appendingPathComponent(name), atomically: true, encoding: .utf8)
+        }
         let scripts = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
         let transcript = (1...20).map { ChatTurn(role: $0.isMultiple(of: 2) ? "assistant" : "user", text: "Turn \($0)\n]\n\n" + String(repeating: "旅", count: 1000)) }
+        var small = HarnessConfig.default
+        small.customProviders = [CustomLLMEndpoint(id: "custom-1", name: "Test", baseURL: "http://localhost", model: "test", hasKey: false, contextLength: 65_536)]
+        small.provider = "custom-1"
         let fixture: [String: Any] = [
+            "smallBootstrap": GuestScripts.bootstrap(config: small, agentAPIKey: ""),
             "seed": try XCTUnwrap(AgentLink.seed(transcript)),
             "soul": GuestFiles.soul(config: .default),
             "handbook": GuestFiles.handbook(config: .default),
@@ -99,14 +105,62 @@ final class RequestContextTests: XCTestCase {
         let wire = try XCTUnwrap(try JSONSerialization.jsonObject(with: body) as? [String: Any])
         XCTAssertNil(wire["dictator_fold_batches"])
         let messages = try XCTUnwrap(wire["messages"] as? [[String: Any]])
-        XCTAssertEqual(messages[1]["content"] as? String, "restore group a")
-        XCTAssertEqual(messages.count, rows.count - 1)
+        XCTAssertNil(messages[1]["content"])
+        XCTAssertEqual(messages[2]["role"] as? String, "tool")
+        XCTAssertEqual(messages[2]["tool_call_id"] as? String, "a")
+        XCTAssertEqual(messages[2]["content"] as? String, "restore group a")
+        XCTAssertEqual(messages.count, rows.count)
         var auxiliary: [String: Any] = ["messages": rows]
         LLMRequestJSON.project(&auxiliary)
         let compact = try XCTUnwrap(auxiliary["messages"] as? [[String: Any]])
         XCTAssertEqual(compact[2]["content"] as? String, original)
         XCTAssertTrue(try XCTUnwrap(compact[4]["content"] as? String).contains("call_id a"))
         XCTAssertEqual(compact[6]["content"] as? String, original)
+    }
+
+    func testOnlyIdenticalDiscoveryOutputsShareAReferenceWithinTheTurn() throws {
+        let schema = String(repeating: "schema", count: 200)
+        var rows: [[String: Any]] = [["role": "user", "content": "search"]]
+        func append(_ name: String, _ id: String, _ output: String) {
+            let function = ["name": name, "arguments": "{}"]
+            rows.append(["role": "assistant", "tool_calls": [["id": id, "function": function]]])
+            rows.append(["role": "tool", "tool_call_id": id, "content": output])
+        }
+        append("tool_describe", "first", schema)
+        append("tool_search", "different-tool", schema)
+        append("tool_describe", "changed", schema + "updated")
+        append("mcp__telegram__search_messages", "hit", schema)
+        append("tool_describe", "repeat", schema)
+        rows.append(["role": "user", "content": "next"])
+        append("tool_describe", "fresh", schema)
+        append("tool_describe", "latest", schema)
+        var request: [String: Any] = ["messages": rows, "tools": [["type": "function", "function": ["name": "tool_search"]]]]
+        LLMRequestJSON.project(&request)
+        let messages = try XCTUnwrap(request["messages"] as? [[String: Any]])
+        for (before, after) in zip(rows, messages) {
+            switch before["tool_call_id"] as? String {
+            case "repeat": XCTAssertEqual(after["content"] as? String, "[Identical full tool output above at call_id first.]")
+            case "latest": XCTAssertEqual(after["content"] as? String, "[Identical full tool output above at call_id fresh.]")
+            default: XCTAssertEqual(before as NSDictionary, after as NSDictionary)
+            }
+        }
+        XCTAssertEqual(messages.count, rows.count)
+    }
+
+    func testFoldedBatchKeepsTheReasoningEcho() throws {
+        let call: [String: Any] = ["id": "a", "function": ["name": "read_file", "arguments": "{}"]]
+        let rows: [[String: Any]] = [
+            ["role": "user", "content": "read"],
+            ["role": "assistant", "tool_calls": [call], "reasoning_content": String(repeating: "t", count: 900)],
+            ["role": "tool", "content": "data", "tool_call_id": "a"],
+            ["role": "assistant", "content": "done"]
+        ]
+        var request: [String: Any] = ["messages": rows, "dictator_fold_batches": [[1, 2, "restore group a"]]]
+        LLMRequestJSON.project(&request)
+        let messages = try XCTUnwrap(request["messages"] as? [[String: Any]])
+        XCTAssertEqual(messages[1]["reasoning_content"] as? String, " ")
+        XCTAssertNil(messages[1]["reasoning"])
+        XCTAssertEqual(messages[2]["content"] as? String, "restore group a")
     }
 
     func testHistoryReceipt() {
@@ -123,11 +177,15 @@ final class RequestContextTests: XCTestCase {
 
     func testOnlyDeliveredMemoriesCountAsShown() throws {
         let memory = UserMemory(url: nil, journal: Journal(url: nil))
-        let facts = ["- " + String(repeating: "旅", count: 500), "- first", "- second", "- third", "- fourth"]
+        let oversized = "- " + String(repeating: "🧳", count: 500)
+        let facts = [oversized, "- first", "- second", "- third", "- fourth"]
         let context = memory.context(for: "which trips did I plan", chat: "trip", includeMemories: true, deep: { _ in facts })
         XCTAssertTrue(try XCTUnwrap(context).contains("- third"))
         XCTAssertFalse(try XCTUnwrap(context).contains("- fourth"))
+        XCTAssertGreaterThan(UserMemory.inertLine(oversized).utf8.count + 1, 1200, "even capped, the long line is over the budget")
+        XCTAssertFalse(try XCTUnwrap(context).contains("🧳"))
         let next = memory.context(for: "which other trips did I plan", chat: "trip", includeMemories: true, deep: { _ in facts })
         XCTAssertTrue(try XCTUnwrap(next).contains("- fourth"))
+        XCTAssertFalse(try XCTUnwrap(next).contains("🧳"))
     }
 }

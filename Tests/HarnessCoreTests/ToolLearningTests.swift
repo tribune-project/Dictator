@@ -22,7 +22,7 @@ final class ToolLearningTests: XCTestCase {
     }
 
     private func turn(_ learning: ToolLearning, chat: String = "5-1", user: String, calls: [Call], tools: [[String: Any]] = [], now: Date = Date()) {
-        learning.note(body: body(user: user, calls: calls, tools: tools))
+        learning.note(body: body(user: user, calls: calls, tools: tools), now: now)
         learning.finish(chat: chat, request: user, now: now)
     }
 
@@ -59,6 +59,26 @@ final class ToolLearningTests: XCTestCase {
         XCTAssertEqual(trajectory.calls[0].arguments, #"{"chat":"Mom","limit":500}"#)
         XCTAssertNotNil(trajectory.schemas["terminal"])
         XCTAssertTrue(trajectory.user.hasSuffix("last messages from Mom"))
+    }
+
+    func testSnapshotChecksEarlierMessagesButKeepsOnlyTheLastTurn() throws {
+        func snapshot(_ messages: [Any]) throws -> ToolTurnSnapshot? {
+            ToolTurnSnapshot(try JSONSerialization.data(withJSONObject: ["messages": messages]))
+        }
+        let history: [Any] = [
+            ["role": "user", "content": "earlier"],
+            ["role": "tool", "tool_call_id": "old", "content": "obsolete"],
+            ["role": "user", "content": [["text": "Résumé"], ["type": "image"]]],
+            ["role": "assistant", "content": "checking"],
+            ["role": "tool", "tool_call_id": "a", "content": "first"],
+            ["role": "tool", "tool_call_id": "a", "content": [["text": "last"]]]
+        ]
+        let turn = try XCTUnwrap(snapshot(history))
+        XCTAssertEqual(turn.user, "Résumé\n[image]")
+        XCTAssertEqual(turn.messages.compactMap { $0["role"] as? String }, ["assistant", "tool", "tool"])
+        XCTAssertEqual(turn.outputs, ["a": "last"])
+        XCTAssertNil(try snapshot([NSNull()] + history))
+        XCTAssertNil(try snapshot(history + [NSNull()]))
     }
 
     func testOneSnapshotCanFeedBothCompletionLearners() throws {
@@ -122,6 +142,96 @@ final class ToolLearningTests: XCTestCase {
         XCTAssertEqual(learning.lessons.first?.seen, 2)
         let hint = learning.hint(for: "set a timer for the pasta", chat: "5-1")
         XCTAssertTrue(hint?.contains("tasks_set_timer: “seconds must be positive” came back 2 times") == true)
+    }
+
+    func testSuccessfulToolDropsOnlyItsFailureOnlyLessonsAcrossRestarts() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("tool-learning-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let learning = ToolLearning(url: url, catalog: [:])
+        let request = "show the last messages from Mom"
+        let failure = bridged("fail", "mcp__telegram__get_messages", "{}", #"{"error":"lookup failed"}"#)
+        turn(learning, user: request, calls: messagesFailThenWork("fix"))
+        for _ in 0..<2 {
+            turn(learning, user: request, calls: [failure])
+        }
+        learning.observe(service: "telegram", tool: "list_chats", seconds: 1, ok: true)
+        learning.observe(service: "telegram", tool: "get_messages", seconds: 1, ok: false)
+        XCTAssertTrue(try XCTUnwrap(learning.hint(for: request, chat: "before")).contains("lookup failed"))
+
+        learning.observe(service: "telegram", tool: "get_messages", seconds: 1, ok: true)
+        for store in [learning, ToolLearning(url: url, catalog: [:])] {
+            let hint = try XCTUnwrap(store.hint(for: request, chat: "after"))
+            XCTAssertFalse(hint.contains("lookup failed"))
+            XCTAssertTrue(hint.contains("changed limit"))
+        }
+    }
+
+    func testTrajectorySuccessClearsFailureEvidenceBeforeANewFailure() {
+        let learning = ToolLearning(url: nil, catalog: [:])
+        let request = "check the widget"
+        let failure = bridged("fail", "mcp__widgets__check_widget", "{}", #"{"error":"compile failed"}"#)
+        for _ in 0..<2 {
+            turn(learning, user: request, calls: [failure])
+        }
+        XCTAssertNotNil(learning.hint(for: request, chat: "before"))
+        turn(learning, user: request, calls: [bridged("ok", "mcp__widgets__check_widget", "{}", ok), failure])
+        XCTAssertNil(learning.hint(for: request, chat: "after"))
+        XCTAssertEqual(learning.lessons.map(\.seen), [1])
+        turn(learning, user: request, calls: [failure])
+        XCTAssertNotNil(learning.hint(for: request, chat: "new failure"))
+    }
+
+    func testAWorkingCorrectionCanReplaceAnInjectedFailureOnlyLesson() throws {
+        let learning = ToolLearning(url: nil, catalog: [:])
+        let request = "show the last messages from Mom"
+        let calls = messagesFailThenWork("fix")
+        for _ in 0..<3 {
+            _ = learning.hint(for: request, chat: "5-1")
+            turn(learning, user: request, calls: [calls[0]])
+        }
+        XCTAssertEqual(learning.lessons.first?.harmful, 1)
+        XCTAssertNotNil(learning.hint(for: request, chat: "5-1"))
+        turn(learning, user: request, calls: calls)
+        XCTAssertTrue(try XCTUnwrap(learning.hint(for: request, chat: "next")).contains("changed limit"))
+    }
+
+    func testFinishingAnOlderFailedTurnAfterRecoveryDoesNotRelearnTheFailure() {
+        let learning = ToolLearning(url: nil, catalog: [:])
+        let request = "check the widget"
+        let failure = bridged("fail", "mcp__widgets__check_widget", "{}", #"{"error":"compile failed"}"#)
+        let earlier = Date(timeIntervalSince1970: 100)
+        learning.note(body: body(user: request, calls: [failure]), now: earlier)
+        learning.observe(service: "widgets", tool: "check_widget", seconds: 1, ok: true, now: earlier + 10)
+        learning.finish(chat: "late", request: request, now: earlier + 20)
+        XCTAssertTrue(learning.lessons.isEmpty)
+    }
+
+    func testOldProfilesWithSuccessesAndSavedServiceFailures() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("tool-learning-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let store = ToolLearning(url: url, catalog: [:])
+        let request = "check the widget"
+        let tool = "widgets_check_widget"
+        let failure = bridged("fail", tool, "{}", #"{"error":"compile failed"}"#)
+        for _ in 0..<2 {
+            turn(store, user: request, calls: [failure])
+        }
+        var saved = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        var profiles = try XCTUnwrap(saved["profiles"] as? [String: [String: Any]])
+        profiles[tool]?["calls"] = 3
+        saved["profiles"] = profiles
+        try JSONSerialization.data(withJSONObject: saved).write(to: url)
+        XCTAssertNil(ToolLearning(url: url, catalog: [:]).hint(for: request, chat: "reopened"))
+
+        profiles[tool]?["calls"] = 2
+        saved["profiles"] = profiles
+        var lessons = try XCTUnwrap(saved["lessons"] as? [[String: Any]])
+        for diagnostic in ["the Loom compiler service stopped", "Couldn’t communicate with a helper application.", "connection refused", "request timed out"] {
+            lessons[0]["example"] = diagnostic
+            saved["lessons"] = lessons
+            try JSONSerialization.data(withJSONObject: saved).write(to: url)
+            XCTAssertNil(ToolLearning(url: url, catalog: [:]).hint(for: request, chat: "reopened"), diagnostic)
+        }
     }
 
     func testARetriedIdenticalCallIsATransientLessonThatNeedsTwoSightings() {
@@ -218,6 +328,33 @@ final class ToolLearningTests: XCTestCase {
         XCTAssertTrue(recipes.all.isEmpty)
     }
 
+    func testOnlyMatchingCallsCountTowardAShortcut() throws {
+        let recipes = TurnRecipes(url: nil)
+        let learning = ToolLearning(url: nil, recipes: recipes, catalog: [:])
+        let timer = bridged("t", "mcp_tasks_set_timer", #"{"seconds": 10}"#, ok)
+        let failed = bridged("f", "mcp_tasks_set_timer", #"{"seconds": 10}"#, #"{"ok": false, "error": "timers are off"}"#)
+        let other = bridged("o", "mcp_tasks_list_tasks", "{}", ok)
+        let request = "timer for 10 sec"
+        recipes.note(body: body(user: request, calls: [timer]))
+        recipes.learn(chat: "5-1", request: request)
+
+        func run(_ calls: [Call]) throws -> TurnRecipe {
+            XCTAssertTrue(learning.hint(for: request, chat: "5-2")?.contains("Shortcut from an earlier turn") == true)
+            turn(learning, chat: "5-2", user: request, calls: calls)
+            return try XCTUnwrap(recipes.all.first)
+        }
+
+        let unrelated = try run([other])
+        XCTAssertNil(unrelated.uses)
+        XCTAssertNil(unrelated.misses)
+        let missed = try run([other, failed])
+        XCTAssertNil(missed.uses)
+        XCTAssertEqual(missed.misses, 1)
+        let recovered = try run([failed, timer])
+        XCTAssertEqual(recovered.uses, 1)
+        XCTAssertEqual(recovered.misses, 1)
+    }
+
     func testAShortcutThatWorksIsCountedAndKept() {
         let recipes = TurnRecipes(url: nil)
         let learning = ToolLearning(url: nil, recipes: recipes, catalog: [:])
@@ -284,6 +421,21 @@ final class ToolLearningTests: XCTestCase {
         turn(learning, user: "convert this media file", calls: [bridged("m", "mcp__media__" + name, "{}", ok)])
         let report = learning.report()
         XCTAssertTrue(report.contains("- media_\(name.lowercased()): 1 call, 0% failed, 2.0s average"), report)
+    }
+
+    func testLessonsKeepIdOrderAndRespectTheGlobalLimit() {
+        let learning = ToolLearning(url: nil, catalog: [:])
+        let limit = ToolLearning.maximumLessons
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        func failure(_ index: Int) -> Call {
+            bridged("a\(index)", "mcp__test__tool\(index)", "{}", limitError)
+        }
+        turn(learning, user: "first", calls: [failure(1)], now: start)
+        turn(learning, user: "fill", calls: (2 ... limit).map(failure), now: start.addingTimeInterval(1))
+        XCTAssertEqual(learning.lessons.map(\.id), Array(1 ... limit))
+
+        turn(learning, user: "overflow", calls: [failure(limit + 1)], now: start.addingTimeInterval(2))
+        XCTAssertEqual(learning.lessons.map(\.id), Array(2 ... (limit + 1)))
     }
 
     func testLessonsAndProfilesPersist() throws {

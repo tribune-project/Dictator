@@ -405,7 +405,7 @@ extension ClientServer {
             text = text.isEmpty ? spoken : "\(spoken)\n\n\(text)"
         }
         let words = ClientServer.guardWords(object["own"], typed: text, transcript: transcript)
-        switch UploadStore.parse(object["files"], transfer: transfer) {
+        switch UploadStore.parse(object["files"], transfer: transfer, language: object["ui_language"] as? String) {
         case let .success(files) where !files.isEmpty:
             guard let uploads else {
                 writer.respondJSON(status: 422, ["error": "This version of Dictator can't receive files."])
@@ -417,7 +417,7 @@ extension ClientServer {
         case .success:
             break
         case let .failure(error):
-            writer.respondJSON(status: 413, ["error": error.message])
+            writer.respondJSON(status: 413, ["error": error.localizedMessage, "retry_inline": error.retryable])
             return
         }
         guard !text.isEmpty else {
@@ -446,7 +446,7 @@ extension ClientServer {
         let turn = GroupTurn(chat: chat, link: link, lines: lines, members: members, history: object["history"], turns: groupTurns, lane: { [hooks] agent in hooks.lane(message, agent) }, explain: { LLMProviders.explain($0, provider: provider) })
         defer { turn.finish() }
         members.forEach { link.noteUserWords(chat: $0.memberKey(in: chat), words) }
-        let first = turn.run(targets.map { ($0, $0.groupPrompt(text, members: members, named: addressees.named)) }, round: 1)
+        let first = turn.run(targets.map { ($0, $0.groupPrompt(text, members: members, named: addressees.named, chat: chat)) }, round: 1)
         var answers = first
         if group.discuss == true, first.count >= 2, !turn.isHalted {
             lines.send(["round": 2])

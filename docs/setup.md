@@ -86,7 +86,8 @@ Debug builds.
 
 ## Install
 
-Needs an Apple silicon Mac on macOS 14 or later. Building requires Xcode 26 or later to compile the Icon Composer app icon
+Needs a Mac on macOS 14 or later. On an Intel Mac the VM is Debian amd64 and the first setup provisions it from Debian's
+cloud image, because the golden image is arm64 only. Building requires Xcode 26 or later to compile the Icon Composer app icon
 (`App/Teleharness.icon`). Its red BETA corner ribbon is `BetaRibbon.svg`, drawn with the lettering as outlined paths by
 `swift scripts/beta-ribbon.swift` run from this folder.
 
@@ -150,8 +151,8 @@ and leaves other destination files intact.
    Dictator discards an unsaved provider key when you leave the Model page or close Settings.
 4. For voice messages, install Whisper in Agent Harness → Plugins. Plugins install in a maintenance boot with NAT,
    even when internet access is off.
-5. The first time an Ask me script runs, macOS asks whether Agent Harness may control that app (Reminders, Notes,
-   Calendar).
+5. Connect Calendar, Reminders, Contacts and Notes individually in Dictator → Plugins. Allow full access for Calendar
+   and Reminders, Contacts access for the address book, and Automation access to Notes. Each change asks for approval.
 
 The app starts the agent automatically at launch once it is paired and set up.
 Choosing Stop cancels automatic recovery for the current run. Starting the agent again enables recovery for the new run.

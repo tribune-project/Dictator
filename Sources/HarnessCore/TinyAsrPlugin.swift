@@ -8,11 +8,19 @@ extension HarnessPlugins {
     public static let tinyasrRepository = "https://github.com/dkaraush/tinyasr.git"
     public static let tinyasrRust = "1.100.1"
     static let tinyasrRustRelease = "2026-11-27"
+    #if arch(x86_64)
+    static let tinyasrRustChecksums = """
+    e8e8f0a79da23a7526aea34f2da59e96ea8f51e4ef5e5a3831f71f41e63a495e  rustc
+    f0a81f7ea2e3238e85fadb3b9f5bc03111ed368697a04dd350567f6ed836d638  cargo
+    27c6ff8ce7d6a968dc98c74e0c214a92a1e7b61d7c2b027189040bc649a4bdc1  rust-std
+    """
+    #else
     static let tinyasrRustChecksums = """
     1c195c642704e29d908f784e4df6b3fd90bc792f8ac8a1b222b1dfa36c8f9e40  rustc
     c1996df187de68a3b637a211424ad17988c78eed483199067333081f38989ee9  cargo
     0d3133492cb063e54073458f05dc59d7ec05a944f6942f47854b6aef74b6ec26  rust-std
     """
+    #endif
 
     public static func tinyasr(latest: Bool = false) -> HarnessPlugin {
         let sources = "/opt/tinyasr/service-source"
@@ -106,7 +114,7 @@ extension HarnessPlugins {
     report "plugin tinyasr: installing the Rust toolchain"
     export DEBIAN_FRONTEND=noninteractive
     apt-get install -y --no-install-recommends build-essential curl xz-utils git ca-certificates socat >>"$LOG" 2>&1 || fail "apt packages"
-    case "$(uname -m)" in aarch64) RUST_TARGET=aarch64-unknown-linux-gnu ;; *) fail "no Rust $RUST_VERSION for $(uname -m)" ;; esac
+    case "$(uname -m)" in aarch64) RUST_TARGET=aarch64-unknown-linux-gnu ;; x86_64) RUST_TARGET=x86_64-unknown-linux-gnu ;; *) fail "no Rust $RUST_VERSION for $(uname -m)" ;; esac
     TOOLCHAIN="$ROOT/rust/$RUST_VERSION"
     if [ "$("$TOOLCHAIN/bin/rustc" --version 2>/dev/null | awk '{print $2}')" != "$RUST_VERSION" ]; then
       rm -rf "$ROOT/rust"
@@ -167,6 +175,7 @@ extension HarnessPlugins {
     deps=$(awk '/^\[/{inside = ($0 ~ /^\[dependencies\]/)} inside && !/^\[/ && !/^[[:space:]]*(#|$)/' Cargo.toml)
     [ -z "$deps" ] || fail "tinyasr has dependencies now"
     \#(tinyasrNeedsRust)
+    \#(tinyasrEventFlags)
 
     report "plugin tinyasr: building"
     rm -rf "$STAGE/tree"
@@ -177,7 +186,7 @@ extension HarnessPlugins {
     cp -R "$SOURCES/service" "$STAGE/tree/service" || fail "service source"
     sed -i 's#path = "../repo"#path = "../tinyasr"#' "$STAGE/tree/service/Cargo.toml"
     chown -R nobody:nogroup "$STAGE/tree" "$STAGE/home" "$STAGE/target" || fail "build folder owner"
-    build() { runuser -u nobody -- env HOME="$STAGE/home" CARGO_HOME="$STAGE/home/cargo" CARGO_NET_OFFLINE=true PATH="$TOOLCHAIN/bin:/usr/bin:/bin" RUSTC="$TOOLCHAIN/bin/rustc" "$TOOLCHAIN/bin/cargo" "$@" --manifest-path "$STAGE/tree/service/Cargo.toml"; }
+    build() { runuser -u nobody -- env HOME="$STAGE/home" CARGO_HOME="$STAGE/home/cargo" CARGO_NET_OFFLINE=true PATH="$TOOLCHAIN/bin:/usr/bin:/bin" RUSTC="$TOOLCHAIN/bin/rustc" RUSTFLAGS="$RUSTFLAGS" "$TOOLCHAIN/bin/cargo" "$@" --manifest-path "$STAGE/tree/service/Cargo.toml"; }
     build generate-lockfile --offline >>"$LOG" 2>&1 || fail "lock file"
     lock="$STAGE/tree/service/Cargo.lock"
     [ "$(grep -c '^\[\[package\]\]' "$lock")" = 2 ] && ! grep -Eq '^(source|checksum) = ' "$lock" || fail "the build wants extra packages"
@@ -287,6 +296,13 @@ extension HarnessPlugins {
     needs=$(sed -n 's/^[[:space:]]*rust-version[[:space:]]*=[[:space:]]*"\([0-9][0-9.]*\)".*/\1/p' Cargo.toml | head -n 1)
     if [ -n "$needs" ] && [ "$(printf '%s\n%s\n' "$needs" "$RUST_VERSION" | sort -V | head -n 1)" != "$needs" ]; then
       fail "tinyasr $COMMIT needs Rust $needs; Dictator builds it with Rust $RUST_VERSION"
+    fi
+    """#
+
+    static let tinyasrEventFlags = #"""
+    RUSTFLAGS='--check-cfg=cfg(tinyasr_replace)'
+    if grep -Eq '^[[:space:]]*Replace[[:space:]]*\(' src/lib.rs; then
+      RUSTFLAGS="$RUSTFLAGS --cfg tinyasr_replace"
     fi
     """#
 
@@ -679,7 +695,7 @@ extension HarnessPlugins {
     struct Transcript {
         committed: String,
         volatile: String,
-        sent: Option<(usize, String)>,
+        sent: Option<(String, String)>,
     }
 
     impl Transcript {
@@ -687,6 +703,12 @@ extension HarnessPlugins {
             for event in events {
                 match event {
                     Event::Commit(words) => {
+                        join(&words, &mut self.committed);
+                        self.volatile.clear();
+                    }
+                    #[cfg(tinyasr_replace)]
+                    Event::Replace(words) => {
+                        self.committed.clear();
                         join(&words, &mut self.committed);
                         self.volatile.clear();
                     }
@@ -702,13 +724,13 @@ extension HarnessPlugins {
 
         fn update(&mut self) -> Option<String> {
             let changed = match &self.sent {
-                Some((length, volatile)) => *length != self.committed.len() || *volatile != self.volatile,
+                Some((committed, volatile)) => *committed != self.committed || *volatile != self.volatile,
                 None => !self.committed.is_empty() || !self.volatile.is_empty(),
             };
             if !changed {
                 return None;
             }
-            self.sent = Some((self.committed.len(), self.volatile.clone()));
+            self.sent = Some((self.committed.clone(), self.volatile.clone()));
             Some(format!("{{\"committed\":{},\"volatile\":{}}}", escape(&self.committed), escape(&self.volatile)))
         }
     }

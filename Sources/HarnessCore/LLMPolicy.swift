@@ -16,26 +16,61 @@ enum LLMRequestJSON {
             let ids = Set(calls.compactMap { $0["id"] as? String })
             guard ids.count == calls.count, outputs.allSatisfy({ $0["role"] as? String == "tool" }),
                   Set(outputs.compactMap { $0["tool_call_id"] as? String }) == ids else { continue }
-            messages.replaceSubrange(span, with: [["role": "assistant", "content": stub]])
+            guard var call = calls.first, let id = call["id"] as? String, var function = call["function"] as? [String: Any] else { continue }
+            function["arguments"] = "{}"
+            call["function"] = function
+            var folded: [String: Any] = ["role": "assistant", "tool_calls": [call]]
+            for key in ["reasoning_content", "reasoning"] {
+                if let thought = messages[start][key] as? String { folded[key] = thought.isEmpty ? thought : " " }
+            }
+            messages.replaceSubrange(span, with: [
+                folded,
+                ["role": "tool", "tool_call_id": id, "content": stub]
+            ])
         }
         let tools = request["tools"] as? [[String: Any]] ?? []
         let hasHistoryTool = tools.contains { tool in
             let name = (tool["function"] as? [String: Any])?["name"] as? String
-            return name == "tool_search" || name == "mcp__harness__expand_history"
+            return name == "tool_search" || name == "tool_call" || name == "mcp__harness__expand_history"
         }
-        if !hasHistoryTool {
-            let latest = messages.lastIndex { $0["role"] as? String == "assistant" } ?? 0
-            var originals: [Data: String] = [:]
-            for index in 0..<latest where messages[index]["role"] as? String == "tool" {
-                guard let output = messages[index]["content"] as? String, output.utf8.count > 2048,
-                      let id = messages[index]["tool_call_id"] as? String, !id.isEmpty, id.utf8.count <= 128,
+        var originals: [Data: String] = [:]
+        var discoveryOutputs: [String: [Data: String]] = [:]
+        var discoveryCalls: [String: String] = [:]
+        for index in messages.indices {
+            let message = messages[index]
+            switch message["role"] as? String {
+            case "user":
+                discoveryOutputs.removeAll()
+                discoveryCalls.removeAll()
+            case "assistant":
+                discoveryCalls.removeAll()
+                for call in message["tool_calls"] as? [[String: Any]] ?? [] {
+                    if let id = call["id"] as? String, let function = call["function"] as? [String: Any],
+                       let name = function["name"] as? String, name == "tool_search" || name == "tool_describe" {
+                        discoveryCalls[id] = name
+                    }
+                }
+            case "tool":
+                guard let id = message["tool_call_id"] as? String,
+                      discoveryCalls[id] != nil || (!hasHistoryTool && index < latest),
+                      let output = message["content"] as? String,
+                      output.utf8.count > (discoveryCalls[id] == nil ? 2048 : 256),
+                      !id.isEmpty, id.utf8.count <= 128,
                       id.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 || $0 == 95 }) else { continue }
                 let bytes = Data(output.utf8)
-                if let original = originals[bytes] {
-                    messages[index]["content"] = "[Identical full tool output above at call_id \(original).]"
+                let original: String?
+                if let name = discoveryCalls[id] {
+                    original = discoveryOutputs[name]?[bytes]
+                    if original == nil { discoveryOutputs[name, default: [:]][bytes] = id }
                 } else {
-                    originals[bytes] = id
+                    original = originals[bytes]
+                    if original == nil { originals[bytes] = id }
                 }
+                if let original {
+                    messages[index]["content"] = "[Identical full tool output above at call_id \(original).]"
+                }
+            default:
+                continue
             }
         }
         request["messages"] = messages
@@ -78,6 +113,7 @@ public struct LLMPolicy {
     public let effort: String
     public let provider: String
     public let lanes: [AgentLane: LaneRoute]
+    public let customEffort: Bool
 
     public struct LaneRoute: Equatable {
         public let model: String
@@ -89,13 +125,14 @@ public struct LLMPolicy {
         }
     }
 
-    public init(defaultModel: String, allowedModels: [String], maxTokens: Int, effort: String = "", provider: String = "", lanes: [AgentLane: LaneRoute] = [:]) {
+    public init(defaultModel: String, allowedModels: [String], maxTokens: Int, effort: String = "", provider: String = "", lanes: [AgentLane: LaneRoute] = [:], customEffort: Bool = false) {
         self.defaultModel = defaultModel
         self.allowedModels = Set(allowedModels + [defaultModel] + lanes.values.map(\.model))
         self.maxTokens = maxTokens
         self.effort = effort
         self.provider = provider
         self.lanes = lanes
+        self.customEffort = customEffort
     }
 
     public static func lanes(_ config: HarnessConfig) -> [AgentLane: LaneRoute] {
@@ -107,26 +144,41 @@ public struct LLMPolicy {
         return routes
     }
 
-    static func wantsResponses(provider: String, model: String) -> Bool {
-        guard provider == "openai" || provider == LLMProviders.customId else { return false }
+    static func wantsResponses(provider: String, model: String, api: CustomLLMEndpoint.API = .auto) -> Bool {
+        if LLMProviders.isCustomId(provider) {
+            switch api {
+            case .chat: return false
+            case .responses: return true
+            case .auto: break
+            }
+        } else if provider != "openai" {
+            return false
+        }
         let name = model.lowercased().split(separator: "/").last.map(String.init) ?? ""
         return name.hasPrefix("gpt-6")
     }
 
     static func wantsCompletionTokens(provider: String, model: String) -> Bool {
-        guard provider == "openai" || provider == LLMProviders.customId else { return false }
+        guard provider == "openai" || LLMProviders.isCustomId(provider) else { return false }
         let name = model.lowercased().split(separator: "/").last.map(String.init) ?? ""
         return ["gpt-5", "gpt-6", "o1", "o3", "o4"].contains { name.hasPrefix($0) }
     }
 
-    static func applyEffort(_ effort: String, provider: String, maxTokens: Int, efforts: ModelEfforts? = nil, to object: inout [String: Any]) {
+    static func applyEffort(_ effort: String, provider: String, maxTokens: Int, efforts: ModelEfforts? = nil, customEffort: Bool = false, to object: inout [String: Any]) {
         if let efforts, efforts.levels.isEmpty, ["openai", "xai"].contains(provider) {
             object.removeValue(forKey: "reasoning_effort")
         }
         if let efforts, !efforts.levels.isEmpty, let sent = object["reasoning_effort"] as? String, !efforts.ids.contains(sent) {
             object["reasoning_effort"] = ModelEffortCatalog.resolve(sent, efforts: efforts)
         }
-        let effort = ModelEffortCatalog.resolve(effort, efforts: efforts)
+        let isCustom = LLMProviders.isCustomId(provider)
+        if isCustom, !customEffort {
+            object.removeValue(forKey: "reasoning_effort")
+            object.removeValue(forKey: "reasoning")
+            return
+        }
+        let custom = customEffort && isCustom
+        let effort = custom ? LLMPolicy.customEffort(effort, efforts: efforts) : ModelEffortCatalog.resolve(effort, efforts: efforts)
         guard !effort.isEmpty else {
             return
         }
@@ -150,7 +202,21 @@ public struct LLMPolicy {
                 object.removeValue(forKey: "temperature")
             }
         default:
-            break
+            if custom {
+                object["reasoning_effort"] = effort
+            }
+        }
+    }
+
+    static func customEffort(_ requested: String, efforts: ModelEfforts?) -> String {
+        if let efforts, !efforts.levels.isEmpty {
+            return ModelEffortCatalog.resolve(requested, efforts: efforts)
+        }
+        switch requested {
+        case "low", "medium", "high": return requested
+        case "minimal": return "low"
+        case "xhigh", "max": return "high"
+        default: return ""
         }
     }
 
@@ -168,13 +234,85 @@ public struct LLMPolicy {
         return reasoning["enabled"] as? Bool == false || reasoning["exclude"] as? Bool == true && reasoning["effort"] == nil || ["none", "minimal"].contains(reasoning["effort"] as? String ?? "") || (reasoning["max_tokens"] as? NSNumber)?.intValue == 0
     }
 
-    public func decide(path: String, method: String, body: Data, efforts: (String) -> ModelEfforts? = { _ in nil }) -> LLMDecision {
+    public static let designRoute = "harness-design"
+
+    static func definedName(_ tool: Any) -> String? {
+        guard let definition = tool as? [String: Any] else {
+            return nil
+        }
+        return (definition["function"] as? [String: Any])?["name"] as? String ?? definition["name"] as? String
+    }
+
+    static func dropRetiredTools(_ object: inout [String: Any]) {
+        guard let tools = object["tools"] as? [Any] else {
+            return
+        }
+        let kept = tools.filter { tool in
+            definedName(tool).map { !GuestGuardPlugin.retiredToolNames.contains($0) } ?? true
+        }
+        guard kept.count != tools.count else {
+            return
+        }
+        if kept.isEmpty {
+            object.removeValue(forKey: "tools")
+        } else {
+            object["tools"] = kept
+        }
+    }
+
+    static func isForwardableQuery(_ query: String) -> Bool {
+        guard query.utf8.count <= 2048 else {
+            return false
+        }
+        return URLComponents(string: "http://host/?" + query)?.percentEncodedQuery == query
+    }
+
+    static func decodedUpstreamPath(_ raw: String) -> String? {
+        let rawBytes = Array(raw.utf8)
+        guard !rawBytes.isEmpty, rawBytes.count <= 512, rawBytes.allSatisfy({ allowedRawByte($0) }) else {
+            return nil
+        }
+        let rawSegments = raw.split(separator: "/", omittingEmptySubsequences: false)
+        guard rawSegments.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else {
+            return nil
+        }
+        guard let decoded = raw.removingPercentEncoding, !decoded.contains("%") else {
+            return nil
+        }
+        guard decoded.utf8.allSatisfy({ (0x21...0x7e).contains($0) && $0 != 0x5c && $0 != 0x3f && $0 != 0x23 }) else {
+            return nil
+        }
+        let decodedSegments = decoded.split(separator: "/", omittingEmptySubsequences: false)
+        guard decodedSegments.count == rawSegments.count, !decoded.contains(".."),
+              decodedSegments.allSatisfy({ !$0.isEmpty && $0 != "." }) else {
+            return nil
+        }
+        return decoded
+    }
+
+    private static func allowedRawByte(_ byte: UInt8) -> Bool {
+        switch byte {
+        case 0x30...0x39, 0x41...0x5a, 0x61...0x7a: return true
+        case UInt8(ascii: "-"), UInt8(ascii: "."), UInt8(ascii: "_"), UInt8(ascii: "~"), UInt8(ascii: "!"), UInt8(ascii: "$"),
+             UInt8(ascii: "&"), UInt8(ascii: "'"), UInt8(ascii: "("), UInt8(ascii: ")"), UInt8(ascii: "*"), UInt8(ascii: "+"),
+             UInt8(ascii: ","), UInt8(ascii: "="), UInt8(ascii: ":"), UInt8(ascii: "@"), UInt8(ascii: "%"), UInt8(ascii: "/"):
+            return true
+        default: return false
+        }
+    }
+
+    private func isAllowed(_ path: String) -> Bool {
+        LLMPolicy.allowedPaths.contains(where: { path == $0 || path.hasPrefix($0 + "/") })
+    }
+
+    public func decide(path: String, method: String, body: Data, efforts: (String) -> ModelEfforts? = { _ in nil }, design: () -> String? = { nil }) -> LLMDecision {
         guard path.hasPrefix("/llm/v1/") else {
             return .reject(status: 404, message: "unknown llm route")
         }
         let upstreamPath = String(path.dropFirst("/llm/v1/".count))
-        let isAllowed = LLMPolicy.allowedPaths.contains(where: { upstreamPath == $0 || upstreamPath.hasPrefix($0 + "/") })
-        guard isAllowed, !upstreamPath.contains(".."), provider != "chatgpt" || ["chat/completions", "models"].contains(upstreamPath) else {
+        guard let decodedPath = LLMPolicy.decodedUpstreamPath(upstreamPath),
+              isAllowed(upstreamPath), isAllowed(decodedPath),
+              provider != "chatgpt" || (["chat/completions", "models"].contains(upstreamPath) && upstreamPath == decodedPath) else {
             return .reject(status: 403, message: "llm endpoint \(upstreamPath) is not allowed by the harness")
         }
         guard method == "POST", upstreamPath == "chat/completions" else {
@@ -183,18 +321,29 @@ public struct LLMPolicy {
         guard var object = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else {
             return .reject(status: 400, message: "request body is not a json object")
         }
+        LLMPolicy.dropRetiredTools(&object)
         var rewrittenModel: String?
         let requested = object["model"] as? String ?? ""
-        let lane = AgentLane.route(requested).flatMap { lanes[$0] }
-        if let lane {
+        let designing = requested == LLMPolicy.designRoute
+        let lane = designing ? nil : AgentLane.route(requested).flatMap { lanes[$0] }
+        if designing {
+            object["model"] = design() ?? lanes[.fast]?.model ?? defaultModel
+        } else if let lane {
             object["model"] = lane.model
         } else if !allowedModels.contains(requested) {
             object["model"] = defaultModel
             rewrittenModel = requested
         }
         for key in ["max_tokens", "max_completion_tokens"] {
-            if let value = (object[key] as? NSNumber)?.intValue, value > maxTokens {
-                object[key] = maxTokens
+            guard let limit = object[key] else {
+                continue
+            }
+            if let value = (limit as? NSNumber)?.intValue {
+                if value > maxTokens {
+                    object[key] = maxTokens
+                }
+            } else {
+                object.removeValue(forKey: key)
             }
         }
         if object["max_tokens"] == nil && object["max_completion_tokens"] == nil {
@@ -214,7 +363,8 @@ public struct LLMPolicy {
             object.removeValue(forKey: "reasoning")
             object["reasoning_effort"] = LLMPolicy.raisesDisabledReasoning(modelEfforts, requested: sentEffort) ? lowest : sentEffort
         }
-        LLMPolicy.applyEffort(lane?.effort ?? effort, provider: provider, maxTokens: maxTokens, efforts: modelEfforts, to: &object)
+        let routeEffort = designing ? DesignModel.lowestEffort(modelEfforts) : lane?.effort
+        LLMPolicy.applyEffort(routeEffort ?? effort, provider: provider, maxTokens: maxTokens, efforts: modelEfforts, customEffort: customEffort, to: &object)
         if provider == "openrouter" {
             if object["reasoning"] == nil, let requestedEffort = object["reasoning_effort"] as? String {
                 object["reasoning"] = ["effort": requestedEffort]

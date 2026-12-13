@@ -333,6 +333,32 @@ final class MissionsTests: XCTestCase {
         XCTAssertNotNil(missions.mission(mission.id)?.contacts.first?.followUpAt, "and the follow-up the agent just set is kept for that retry")
     }
 
+    func testCompletedFollowUpAndItsNoteSurviveTogether() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("missions.json")
+        let clock = Clock()
+        let snapshots = Box<Mission>()
+        let missions = Missions(url: url, journal: Journal(url: nil), now: {
+            if let stored = StateFile.load([Mission].self, from: url, dates: true)?.first {
+                snapshots.add(stored)
+            }
+            return clock.date
+        })
+        let mission = try missions.create(title: "Check", goal: "Check progress", kind: nil, chat: "42", deadline: clock.date).get()
+        let changed = expectation(description: "saved follow-up")
+        missions.onChange = { changed.fulfill() }
+        missions.run = { _, _ in .success("NO_REPLY") }
+        missions.tick()
+        wait(for: [changed], timeout: 5)
+
+        let reopened = Missions(url: url, journal: Journal(url: nil))
+        let saved = try XCTUnwrap(reopened.mission(mission.id))
+        XCTAssertEqual(saved.deadlineNoted, true)
+        XCTAssertEqual(saved.events.last?.text, "Follow-up turn: NO_REPLY")
+        XCTAssertFalse(snapshots.all.contains { $0.deadlineNoted == true && $0.events == mission.events })
+    }
+
     func testAFollowUpCutOffByAQuitIsStillDueAfterARestart() throws {
         let url = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("missions-\(UUID().uuidString).json")
         defer { try? FileManager.default.removeItem(at: url) }
@@ -397,6 +423,18 @@ final class MissionsTests: XCTestCase {
         XCTAssertEqual(loaded.rules, "max 100 EUR")
         XCTAssertEqual(loaded.contacts.first?.followUpAt, clock.date.addingTimeInterval(1800))
         XCTAssertEqual(loaded, second.all.first)
+    }
+
+    func testMissionListMatchesIndividualSummariesInReverseOrder() throws {
+        let clock = Clock()
+        let missions = Missions(url: nil, journal: Journal(url: nil), now: { clock.date })
+        let first = try missions.create(title: "First", goal: "Compare", kind: nil, chat: "42", deadline: clock.date.addingTimeInterval(3600)).get()
+        let second = try missions.create(title: "Second", goal: "Check", kind: nil, chat: "42").get()
+        let updated = try missions.contact(second.id, .init(name: "Store", contacted: true, followUpMinutes: 10)).get()
+        let handler = TaskToolHandler(tasks: nil, automations: nil, agents: nil, missions: missions, account: { _ in "42" })
+        let result = try XCTUnwrap(call(handler, "mission_list", [:])["result"] as? [String: Any])
+        let rows = try XCTUnwrap(result["missions"] as? [[String: Any]])
+        XCTAssertEqual(rows as NSArray, [updated.summary, first.summary] as NSArray)
     }
 
     func testMissionToolsFromTheChat() throws {

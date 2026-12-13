@@ -36,6 +36,8 @@ letter and number matching.
 
 Resetting an assistant conversation clears both its current goal and its last finished goal from the local goal store.
 
+The scheduler checks for work at startup and waits 15 seconds after each check. Restarting it replaces the previous timer so checks stay on a single schedule.
+
 After a break, recurring automations run once and resume on their original schedule. Whole-day intervals follow the local calendar.
 
 An automation that is waiting to start uses its current settings. Pausing, removing, or moving it to a later time takes effect before the next run starts. A run that has already started can still finish.
@@ -65,7 +67,78 @@ Settings: `model` (default `anthropic/claude-sonnet-5.5`), `allowedModels`, `dai
 the VM; Hermes' own `memory` is always left out because the shared memory service replaces it), `llmBaseURL` (any OpenAI-compatible endpoint), `cpus`, `memoryMB`, `diskGB`, `hermesChannel`, `embeddingModel`,
 `autoSpeed` and `fastModel` (quick messages and agents set to fast), `effort`, and for the ChatGPT plan
 `serviceTier priority` (faster steps that use the plan's limits faster; it turns itself off if the plan refuses it)
-and `verbosity`.
+and `verbosity`. `backend` picks where the agent runs: `local` (the default, inside the VM on this Mac) or `remote`
+(the agent's gateway lives on another machine reached over SSH — set `remoteAgentPort`, the gateway's API port on
+that machine, default 8642). In remote mode nothing is provisioned and no VM is started; VM-only features (voice transcription,
+plugins, Deep Memory, the Computer page, agent updates) are off until the backend is switched back to `local`.
+In remote mode the SSH transport carries both channels in one outbound connection from the Mac, driven by the
+system `ssh`; set `sshMode` to choose how the tunnel reaches the remote host:
+
+| Key | Effect |
+|---|---|
+| `sshMode` | `profile` (the default) reuses a named profile from your SSH config; `manual` carries an explicit target |
+| `sshProfile` | Mode A: the alias passed straight to `ssh` (any alias not in the discovered list works too; `ssh -G` resolves it) |
+| `sshConfigFile` | Mode A: an alternative SSH config file instead of `~/.ssh/config` (`default` clears it); the profile list follows its `Include`s recursively and never lists wildcard patterns |
+| `sshHost` | Mode B: hostname or IP address |
+| `sshUser` | Mode B: SSH username |
+| `sshPort` | Mode B: SSH port (default 22) |
+| `sshIdentityFile` | Mode B: identity file path (`default` clears it) |
+| `sshJump` | Mode B: optional jump host, passed to `ssh -J` verbatim |
+
+The alias or the manual fields are handed to `ssh` as an argument array — never a shell string — so native
+OpenSSH semantics (ProxyJump, ProxyCommand, Match, the agent, the Keychain, known_hosts) apply unchanged, and
+host key verification is never disabled. The tunnel runs in batch mode, so Dictator never accepts a host key on the
+user's behalf: connect to the host once with `ssh` in Terminal (the setup below does) to check and save its key, and
+a changed or unknown key is refused. The tunnel never forwards the SSH agent or X11 and never runs a `LocalCommand`,
+so the remote agent can't use the Mac's SSH keys.
+Authentication stays entirely inside OpenSSH, so keys and passphrases are never copied into the config. Remote mode
+always runs through this tunnel. On the Mac both ends are owner-only Unix sockets in Dictator's folder
+(`remote-agent-<launch>.sock`, `remote-proxy-<launch>.sock`, new names on every launch), so no TCP port is opened on the Mac. The reverse forward asks the remote
+sshd to bind `127.0.0.1:<remoteProxyPort>` (8080 by default); sshd honours that only when its `GatewayPorts` is `no` (the default) or
+`clientspecified`, so keep it that way on the remote host.
+
+### What remote mode gives up
+
+Remote mode is weaker than the local VM. Read this before you turn it on.
+
+- The remote agent reaches only `POST /llm/v1/chat/completions` and `GET /llm/v1/models` on the Mac's proxy, without a
+  query string; every other method and path is refused, so it can't spend the provider key on embeddings or call
+  provider admin endpoints. No Dictator tools reach it: not Telegram actions, memory,
+  tasks, widgets, Mac scripts or the rest.
+- None of the Dictator guards apply on the remote host: the injection guard, the guardian, the egress relay, the
+  internet switch, Lockdown and approvals. Hermes' own terminal and web tools run with the remote user's rights.
+- Dictator still sends the chat history, the memory card and the memory context to the remote host. The daily memory
+  review stays off in remote mode, so the remote agent never rewrites the Mac's memory.
+- Use a single-user host that you trust. Any local user on that host can connect to the forwarded port.
+- The remote agent key and the proxy token are kept in the Mac Keychain, and they are also stored on the remote host
+  in the `dictator` Hermes profile. `remote-credentials` prints them.
+- If the tunnel drops in the middle of a turn, Dictator replays the turn, so remote side effects can run twice.
+
+The gateway's port on the remote host is `remoteAgentPort` (8642 by default), and the proxy port the tunnel binds there
+is `remoteProxyPort` (8080 by default); change it if 8080 is taken. Set up the remote profile with
+`agent-harness remote-credentials --script | ssh <host> 'sh -s'`, so the tokens don't land in the remote shell history.
+When Hermes runs in a container, pipe it into the container instead: `ssh <host> 'docker exec -i -u <user> <container> sh -s'`.
+`remote-credentials --rotate` makes new tokens; quit Dictator first (it refuses while Dictator runs, because the running
+proxy would keep accepting the old token), then run the setup again and start the agent. Stored tokens that aren't
+64 hex digits, or Keychain items another app created, are never used: Dictator makes its own.
+Until the remote profile has the new agent key, the agent stays at Connecting: readiness is checked on the gateway's
+authenticated `/v1/models`, not on its open `/health`.
+The tunnel always runs its own SSH connection (`ControlMaster=no`, `ControlPath=none`, `ForkAfterAuthentication=no`),
+whatever the profile says, so Quit closes its forwards even when the profile uses connection sharing.
+The setup writes both tokens into the profile's `.env` (mode 600) with the shell's own `printf`, so no command line on
+the host carries them; `config.yaml` only holds the `${DICTATOR_PROXY_TOKEN}` reference. The setup always sets `approvals.mode manual`,
+`approvals.unattended_mode deny` and `approvals.timeout 15` on the remote profile, whatever `autoApprove` says for the
+VM. Dictator doesn't answer approval cards, so a dangerous command is refused instead of waiting. The setup restarts the
+gateway with `gateway restart --interrupt --detach`, which returns even without a system service; older Hermes without
+`--detach` falls back to a background `gateway run --replace`.
+Remote chat sessions live in `sessions-remote-<gateway>.json`, one file per SSH host or profile and `remoteAgentPort`,
+apart from the VM's. Switching the gateway starts fresh sessions and switching back resumes the old ones. Reset in remote
+mode clears every gateway's sessions and queues their Hermes deletions in that gateway's own file; each queue is sent
+only when its own gateway next answers. While Dictator runs it owns these files, so `agent-harness reset` asks you to
+quit it or reset in the app. The setup also pins `api_key` on the `harness-fast` and `harness-deep` routes to the proxy
+token, so a rotation reaches routes that had their own key; Hermes stores those in `config.yaml`, so the setup makes it
+readable only by the remote user. Remote turns don't feed tool lessons or shortcuts, which
+come from VM runs, and a memory review runs only against the local VM.
 
 While the agent is running, Settings and status show today's request count from the running limit counter.
 When the agent is stopped, they read the last saved count.
@@ -74,7 +147,11 @@ When the agent is stopped, they read the last saved count.
 
 Custom agents are named specialists with their own memory. Any agent can ask another (`ask_agent`), ask several in
 parallel (`ask_agents`), or hand one a whole job in the background (`delegate_to_agent`); the delegating agent gets a
-turn with the result. Missions keep long jobs with other people (hotel quotes, bookings, staff tasks) on record with
+turn with the result. An asked agent treats a teammate's request as work within its role, so a "director" agent can
+split a request you gave it between specialists. A teammate is never you, though: no agent can approve a send, a
+payment, a booking or a risky command on your behalf, those still ask you. Questions that start in a hook or an
+automation are marked as such all the way down the chain, and agents asked that way only answer and research.
+Missions keep long jobs with other people (hotel quotes, bookings, staff tasks) on record with
 contacts, offers and follow-ups that wake the agent, and every message to a contact waits for the user's approval
 unless they allow otherwise. Once a mission reaches 40 contacts, existing contacts can still be updated. An
 addition rejected at the limit leaves the saved mission and its update time alone. See CONTRIBUTING.md for
@@ -87,7 +164,8 @@ picks the model: the default is `nvidia/nemotron-3.5-embed-8b:free` on OpenRoute
 facts and the conversations from other chats that closely match it. Recall falls back to words when the endpoint
 fails or is slow. `/recall <question>` searches from chat.
 Clearing shared memory also discards pending and already cached recall context on the Mac.
-When the embedding model changes, results that started under the previous model are discarded from the local search index.
+It resets the local vector cache, including on disk. Earlier lookups and background indexing cannot put those vectors
+back after a reset or a change of embedding model.
 
 Deep Memory is a default plugin that runs [Hindsight](https://github.com/vectorize-io/hindsight) (MIT), an
 open-source agent memory engine, inside the VM: PostgreSQL with pgvector, multilingual ONNX embeddings
@@ -120,8 +198,9 @@ answers questions about it.
 Forget Everything clears the displayed facts and answers immediately. The page waits for Deep Memory to finish
 clearing before fetching facts or answering another question.
 
-The local app-usage log keeps 30 days of chat and feature openings. Reopening the log, reading its count or building
-a digest also removes expired openings, even when Telegram has sent no new activity.
+The local app-usage log keeps 30 days of chat and feature openings. On load it orders saved events by time so that
+a recent entry cannot hide an expired one. Opening the log, reading its count or building a digest removes expired
+entries even when Telegram has sent no new activity.
 
 Files live in `~/Library/Application Support/AgentHarness` (`AGENT_HARNESS_HOME` overrides it for the tools and the
 client):
@@ -135,7 +214,7 @@ client):
 The app starts provisioning in the background when it opens without a VM, so it runs while the user connects
 Telegram and chooses a model. Removing the VM turns that off until the user sets one up again.
 
-1. Downloads `debian-13-genericcloud-arm64.tar.xz` and checks it against Debian's `SHA512SUMS`.
+1. Downloads `debian-13-genericcloud-arm64.tar.xz` (`-amd64` on an Intel Mac) and checks it against Debian's `SHA512SUMS`.
 2. Builds a cloud-init `NoCloud` seed ISO with `hdiutil` (`GuestScripts.userData`).
 3. Boots over EFI with NAT networking (up to 6 CPUs and 6 GB, `HarnessResources.setup`), while the provision script:
    - installs the packages the agent's installer needs (`GuestScripts.firstPackages`: `socat`, `git`, `libatomic1`
@@ -170,6 +249,8 @@ endpoint, the placeholder key, the per-boot API key, the toolsets and the two MC
 
 For Blender renders on the Mac, Dictator checks the 40 MiB attachment limit before loading the finished image.
 For larger images, reduce the render size or choose JPEG output.
+If Blender exits with an error before confirming completion, Dictator keeps the log and removes the
+partial image only when a single file matches the expected output name and format.
 
 ## Loom widgets
 
@@ -180,7 +261,7 @@ The agent writes simple widgets as one `.loom` file and games or multi-file tool
 | `widget_docs` | One English query: a symbol, a topic (long topics come in parts, `animation 2`), `search <words>` for the best sections of every widget doc, a section id from a search, `guide`, `examples`, a library or a named example (`example calculator`; `example beacon` for 3D, `example platformer` or `example arcade` for 2D). |
 | `check_widget` | Compiles at `.untrusted` trust in XPC. The profile admits bounded 2D and 3D games, inline art and the widget libraries. Compiler errors carry line and column. |
 | `preview_widget` | Renders the widget with LoomUI (light or dark, any width, optional taps and state) and saves a PNG to `~/previews` in the VM, with the element tree, final state, emitted events and notes about events Telegram would ignore. |
-| `send_widget` | Sends a saved widget by name, or a tested bubble project by its id `assistant.<name>`; resending a project updates its message, and Install there opens Telegram's install sheet. Runs the full gate (`LoomWidget.verify`: compile, validate, warnings as errors, headless render in both themes at the requested size with no runtime errors) and only then sends `{loom, loomVersion, width, height, name, state}`. A failure goes back to the model; after five failed attempts in a row it stops and the model answers in text. Only source is ever sent, never `.loomb`; the app recompiles it. The payload is specified in `docs/loom/plugins/loom-widgets.md`. |
+| `send_widget` | Sends a saved widget by name or a tested bubble project by ID (`assistant.<name>`). Resending a project updates its message. Install opens Telegram's install sheet. For saved widgets, `LoomWidget.verify` validates the state, compiles the source once and renders the light and dark themes independently at the requested size. Compiler warnings and rendering errors block delivery. The model receives each failure and answers in text after five consecutive failures. Telegram receives `{loom, loomVersion, width, height, name, state}` and recompiles the source. The payload excludes `.loomb` files and is specified in `docs/loom/plugins/loom-widgets.md`. |
 | `show_table`, `show_review` | Built-in Loom cards (`TableCard.loom`, `ReviewCard.loom`) filled through `state`; a review's picture is sent as a photo before the card. |
 
 The agent writes `~/widgets/<name>/widget.loom` directly and sends it by name. The guest attaches the source.

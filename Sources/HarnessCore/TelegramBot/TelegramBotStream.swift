@@ -29,6 +29,7 @@ public final class TelegramBotReplyStream {
 
     private let api: TelegramBotAPI
     private let chat: Int64
+    private let thread: Int64?
     private let journal: Journal
     private let now: () -> Date
     private let sleep: (TimeInterval) -> Void
@@ -49,9 +50,10 @@ public final class TelegramBotReplyStream {
     private var lastWrite: Date?
     private var holdUntil: Date?
 
-    public init(api: TelegramBotAPI, chat: Int64, journal: Journal, now: @escaping () -> Date = Date.init, sleep: @escaping (TimeInterval) -> Void = Thread.sleep(forTimeInterval:), limit: Int = TelegramBotReply.limit, thinking: Bool = false, rich: Bool = false, allowed: @escaping () -> Bool = { true }) {
+    public init(api: TelegramBotAPI, chat: Int64, thread: Int64? = nil, journal: Journal, now: @escaping () -> Date = Date.init, sleep: @escaping (TimeInterval) -> Void = Thread.sleep(forTimeInterval:), limit: Int = TelegramBotReply.limit, thinking: Bool = false, rich: Bool = false, allowed: @escaping () -> Bool = { true }) {
         self.api = api
         self.chat = chat
+        self.thread = thread
         self.journal = journal
         self.now = now
         self.sleep = sleep
@@ -131,7 +133,7 @@ public final class TelegramBotReplyStream {
             }
             lastDraft = moment
             while drafts != .off {
-                let result = drafts == .rich ? api.sendRichMessageDraft(chat: chat, draft: draftId, blocks: TelegramBotThinking.blocks(steps)) : api.sendMessageDraft(chat: chat, draft: draftId, formatted: TelegramBotThinking.draft(steps))
+                let result = drafts == .rich ? api.sendRichMessageDraft(chat: chat, draft: draftId, blocks: TelegramBotThinking.blocks(steps), thread: thread) : api.sendMessageDraft(chat: chat, draft: draftId, formatted: TelegramBotThinking.draft(steps), thread: thread)
                 switch result {
                 case .success:
                     draftSteps = steps
@@ -161,12 +163,16 @@ public final class TelegramBotReplyStream {
         show(content, source: nil)
     }
 
-    public func finish(_ reply: String) {
+    public func finish(_ reply: String, fileDelivered: Bool = false) {
         if rich, phase != .done, TelegramBotMarkdown.wantsRich(reply, limit: limit), let markdown = TelegramBotMarkdown.richMarkdown(reply), sendRich(markdown) {
             return
         }
         let parts = TelegramBotReplyStream.parts(reply, limit: limit)
-        settle(parts.isEmpty ? [TelegramBotFormatted(TelegramBotReplyStream.emptyReply)] : parts)
+        if parts.isEmpty && !fileDelivered {
+            settle([TelegramBotFormatted(TelegramBotReplyStream.emptyReply)])
+        } else {
+            settle(parts)
+        }
     }
 
     public func stop(_ note: String) {
@@ -191,7 +197,7 @@ public final class TelegramBotReplyStream {
             sleep(min(holdUntil.timeIntervalSince(now()), TelegramBotReplyStream.longestWait))
             self.holdUntil = nil
         }
-        if case let .failure(error) = retrying({ api.sendRichMessage(chat: chat, markdown: markdown) }) {
+        if case let .failure(error) = retrying({ api.sendRichMessage(chat: chat, markdown: markdown, thread: thread) }) {
             journal.log("telegram-bot", "couldn't send the answer as a rich message; it goes as plain messages: \(error.description)")
             return false
         }
@@ -227,7 +233,7 @@ public final class TelegramBotReplyStream {
         if let live {
             result = api.editMessageText(chat: chat, message: live.id, formatted: shown).map { nil }
         } else {
-            result = api.sendMessage(chat: chat, formatted: shown).map { $0 }
+            result = api.sendMessage(chat: chat, formatted: shown, thread: thread).map { $0 }
         }
         switch result {
         case let .success(id):
@@ -276,7 +282,7 @@ public final class TelegramBotReplyStream {
         }
         for part in parts[index...] {
             guard allowed() else { return }
-            if case let .failure(error) = retrying({ api.sendMessage(chat: chat, formatted: part) }) {
+            if case let .failure(error) = retrying({ api.sendMessage(chat: chat, formatted: part, thread: thread) }) {
                 journal.log("telegram-bot", "couldn't send a message: \(error.description)")
                 return
             }

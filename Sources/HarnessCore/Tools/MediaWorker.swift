@@ -231,7 +231,7 @@ public final class MediaWorker: @unchecked Sendable {
         let path = request["path"] as? String ?? ""
         switch request["op"] as? String {
         case "image":
-            if let data = try? Data(contentsOf: URL(fileURLWithPath: path)), let result = MediaAnalyzer.analyzeHere(data: data, options: options) {
+            if let data = try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe), let result = MediaAnalyzer.analyzeHere(data: data, options: options) {
                 reply["result"] = sanitized(result)
             }
         case "video":
@@ -271,7 +271,7 @@ public final class MediaWorker: @unchecked Sendable {
 
 extension MediaAnalyzer.Options {
     var json: [String: Any] {
-        ["text": text, "accurate": accurate, "labels": labels, "details": details]
+        ["text": text, "accurate": accurate, "labels": labels, "details": details, "briefOnly": briefOnly]
     }
 
     init(json: [String: Any]?) {
@@ -281,5 +281,6 @@ extension MediaAnalyzer.Options {
         accurate = (json["accurate"] as? NSNumber)?.boolValue ?? accurate
         labels = (json["labels"] as? NSNumber)?.intValue ?? labels
         details = (json["details"] as? NSNumber)?.boolValue ?? details
+        briefOnly = (json["briefOnly"] as? NSNumber)?.boolValue ?? briefOnly
     }
 }
